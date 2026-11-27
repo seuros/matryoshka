@@ -13,6 +13,12 @@ module MatryoshkaDemo
   def self.nth_prime(n)
     PrimeCounter.nth_prime(n)
   end
+
+  # True when the Rust tier answers instead of the pure Ruby one.
+  def self.native?
+    defined?(NativeSpeedup::ClassMethods) &&
+      PrimeCounter.singleton_class.ancestors.include?(NativeSpeedup::ClassMethods) || false
+  end
 end
 
 # Attempt to load JVM speedup (JRuby only)

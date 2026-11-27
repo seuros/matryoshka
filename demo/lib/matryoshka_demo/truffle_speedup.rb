@@ -26,10 +26,13 @@ begin
       module TruffleSpeedup
         module ClassMethods
           def count_primes(limit)
+            integer!(limit, 'limit', PrimeCounter::MAX_LIMIT)
             Polyglot.eval('java', 'io.matryoshka.demo.PrimeCounter').countPrimes(limit)
           end
 
           def nth_prime(n)
+            return nil if integer!(n, 'n', PrimeCounter::MAX_N) < 1
+
             Polyglot.eval('java', 'io.matryoshka.demo.PrimeCounter').nthPrime(n)
           end
         end

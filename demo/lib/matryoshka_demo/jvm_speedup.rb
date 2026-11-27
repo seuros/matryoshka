@@ -25,12 +25,22 @@ begin
     module JvmSpeedup
       module ClassMethods
         def count_primes(limit)
-          Java::IoMatryoshkaDemo::PrimeCounter.countPrimes(limit)
+          integer!(limit, 'limit', PrimeCounter::MAX_LIMIT)
+          JvmSpeedup.memory { Java::IoMatryoshkaDemo::PrimeCounter.countPrimes(limit) }
         end
 
         def nth_prime(n)
-          Java::IoMatryoshkaDemo::PrimeCounter.nthPrime(n)
+          return nil if integer!(n, 'n', PrimeCounter::MAX_N) < 1
+
+          JvmSpeedup.memory { Java::IoMatryoshkaDemo::PrimeCounter.nthPrime(n) }
         end
+      end
+
+      # The JVM's OutOfMemoryError as the NoMemoryError the other tiers raise.
+      def self.memory
+        yield
+      rescue Java::JavaLang::OutOfMemoryError
+        raise NoMemoryError, 'failed to allocate memory'
       end
 
       def self.prepended(base)

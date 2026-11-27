@@ -17,6 +17,16 @@ task :compile do
     ruby 'extconf.rb'
     sh 'make'
   end
+  mkdir_p 'lib/matryoshka_demo_native'
+  cp Dir['ext/matryoshka_demo_native/matryoshka_demo_native.{bundle,so}'], 'lib/matryoshka_demo_native/'
+end
+
+# Compile the JVM tier (JRuby, TruffleRuby JVM). Classes are gitignored.
+namespace :compile do
+  task :jvm do
+    sh 'javac', '--release', '21', '-d', 'ext/jvm/classes',
+       *Dir['ext/jvm/src/main/java/**/*.java']
+  end
 end
 
 # Clean build artifacts
@@ -25,6 +35,7 @@ task :clean do
   sh 'rm -f ext/matryoshka_demo_native/Makefile'
   sh 'rm -rf lib/matryoshka_demo_native'
   sh 'rm -rf tmp'
+  sh 'rm -rf ext/jvm/classes'
 end
 
 # Benchmark

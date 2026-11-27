@@ -1,25 +1,70 @@
 # frozen_string_literal: true
 
 module MatryoshkaDemo
-  # Pure Ruby implementation of Sieve of Eratosthenes
-  # This is the fallback when native extension is unavailable
+  # Pure Ruby tier: the Sieve of Eratosthenes, and the argument contract
+  # every other tier (Rust, Java) honours byte for byte.
   class PrimeCounter
-    # Count all prime numbers up to the given limit
-    # @param limit [Integer] upper bound (inclusive)
-    # @return [Integer] count of primes
+    I64_MIN = -(2**63)
+
+    # Largest `limit` count_primes takes; the Rust core's MAX_LIMIT.
+    MAX_LIMIT = 2**32
+
+    # A number at least as large as the nth prime: the Rust core's
+    # `upper_bound`, same integers (Rosser's bound, `ln` replaced by
+    # `2 * bit_length`), so both tiers agree on which `n` fit.
+    def self.upper_bound(n)
+      n < 6 ? 15 : n * n.bit_length * 2
+    end
+
+    # Largest `n` nth_prime takes: the last one whose sieve fits MAX_LIMIT.
+    MAX_N = (1..MAX_LIMIT).bsearch { |n| upper_bound(n) > MAX_LIMIT } - 1
+
+    # Exactly an Integer (no `to_int`) in I64_MIN..=max, or TypeError /
+    # RangeError naming the argument: matryona's `integer_in` messages.
+    def self.integer!(value, name, max)
+      raise TypeError, "#{name} must be an Integer" unless Integer === value
+      raise RangeError, "#{name} must be in #{I64_MIN}..=#{max}" unless value.between?(I64_MIN, max)
+
+      value
+    end
+    private_class_method :integer!
+
+    # Count all prime numbers up to `limit` (inclusive).
+    # @param limit [Integer] at most MAX_LIMIT
+    # @return [Integer]
     def self.count_primes(limit)
+      integer!(limit, 'limit', MAX_LIMIT)
       return 0 if limit < 2
 
-      # Create array: true = potentially prime
+      sieve(limit).count(true)
+    end
+
+    # The nth prime number, 1-indexed; nil for n < 1.
+    # @param n [Integer] at most MAX_N
+    # @return [Integer, nil]
+    def self.nth_prime(n)
+      integer!(n, 'n', MAX_N)
+      return nil if n < 1
+
+      seen = 0
+      sieve(upper_bound(n)).each_with_index do |prime, i|
+        next unless prime
+
+        seen += 1
+        return i if seen == n
+      end
+      nil # unreachable: upper_bound is never below the nth prime
+    end
+
+    # true at every prime index in 0..limit.
+    def self.sieve(limit)
       is_prime = Array.new(limit + 1, true)
       is_prime[0] = false
       is_prime[1] = false
 
-      # Sieve of Eratosthenes
       i = 2
       while i * i <= limit
         if is_prime[i]
-          # Mark multiples as composite
           j = i * i
           while j <= limit
             is_prime[j] = false
@@ -28,50 +73,8 @@ module MatryoshkaDemo
         end
         i += 1
       end
-
-      # Count remaining primes
-      is_prime.count(true)
+      is_prime
     end
-
-    # Find the nth prime number (1-indexed)
-    # @param n [Integer] which prime to find (1 = first prime = 2)
-    # @return [Integer] the nth prime
-    def self.nth_prime(n)
-      return nil if n < 1
-
-      # Estimate upper bound for nth prime
-      # Using approximation: nth prime ≈ n * ln(n) for n > 5
-      if n < 6
-        primes = [2, 3, 5, 7, 11]
-        return primes[n - 1]
-      end
-
-      limit = (n * (Math.log(n) + Math.log(Math.log(n)))).to_i
-      limit = [limit, 2 * n].max # Safety margin
-
-      # Generate primes up to limit
-      is_prime = Array.new(limit + 1, true)
-      is_prime[0] = false
-      is_prime[1] = false
-
-      count = 0
-      i = 2
-      while i <= limit
-        if is_prime[i]
-          count += 1
-          return i if count == n
-
-          # Mark multiples as composite
-          j = i * i
-          while j <= limit
-            is_prime[j] = false
-            j += i
-          end
-        end
-        i += 1
-      end
-
-      nil # Should not reach here with proper limit estimation
-    end
+    private_class_method :sieve
   end
 end

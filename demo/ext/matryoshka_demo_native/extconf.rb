@@ -1,25 +1,13 @@
 # frozen_string_literal: true
 
-# Skip on platforms without C extension support
-# JRuby: ruby.h is intentionally just "#error JRuby does not support native extensions"
-# TruffleRuby: Has C extension support since 24.0.0, but skipping for now (installation issues)
-# See JRUBY_ANALYSIS.md for details on why Magnus cannot work on JRuby
-if RUBY_ENGINE == 'jruby'
-  puts "Skipping native extension on #{RUBY_ENGINE}"
-  puts 'MatryoshkaDemo will use pure Ruby backend'
-  puts 'Note: JRuby supports FFI gem, but Magnus uses C extensions (Ruby C API).'
-  puts 'See JRUBY_ANALYSIS.md for experimental RbConfig patch attempt.'
+# magnus needs CRuby's C API. JRuby has none (its ruby.h is an #error);
+# TruffleRuby 40 lacks RBasic.flags/klass and the GC write barriers magnus
+# uses. A failing `make` fails `gem install`, so write a no-op Makefile and
+# let the pure Ruby (or JVM) tier answer. See ../../IMPLEMENTATIONS.md.
+if %w[jruby truffleruby].include?(RUBY_ENGINE)
+  puts "Skipping native extension on #{RUBY_ENGINE}; MatryoshkaDemo uses its Ruby/JVM tier"
   File.write('Makefile', "all:\n\t@echo 'Skipping'\ninstall:\n\t@echo 'Skipping'\n")
   exit 0
-end
-
-# TruffleRuby 24.0.0+ has native C extension support (no longer using Sulong)
-# It should work with Magnus, but needs testing with a working TruffleRuby installation
-if RUBY_ENGINE == 'truffleruby'
-  puts "⚠️  TruffleRuby detected - C extension support is experimental"
-  puts "    TruffleRuby 24.0+ has native C extension support (should work with Magnus)"
-  puts "    Attempting compilation... (may fail, will fall back to pure Ruby)"
-  puts
 end
 
 # Check Cargo availability

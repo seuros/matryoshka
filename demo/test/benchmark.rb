@@ -7,58 +7,14 @@ puts "MatryoshkaDemo Benchmark"
 puts "=" * 60
 puts
 
-# Detect which backend is loaded
-# Check if native speedup is disabled via ENV
-native_disabled = ENV['DISABLE_MATRYOSHKA_NATIVE'] || ENV['DISABLE_MATRYOSHKADEMO_NATIVE']
-
-native_loaded = if native_disabled
-  false
-else
-  begin
-    require 'matryoshka_demo_native/matryoshka_demo_native'
-    true
-  rescue LoadError
-    false
-  end
-end
-
-jvm_loaded = if native_disabled || RUBY_ENGINE != 'jruby'
-  false
-elsif RUBY_ENGINE == 'jruby'
-  begin
-    require 'java'
-    Java::IoMatryoshkaDemo::PrimeCounter
-    true
-  rescue NameError, LoadError
-    false
-  end
-else
-  false
-end
-
-truffle_java_loaded = if native_disabled || RUBY_ENGINE != 'truffleruby'
-  false
-elsif RUBY_ENGINE == 'truffleruby'
-  begin
-    require 'polyglot'
-    Polyglot.eval('java', 'io.matryoshka.demo.PrimeCounter')
-    true
-  rescue NameError, LoadError, NoMethodError
-    false
-  end
-else
-  false
-end
-
-backend = if jvm_loaded
-  "Java (via JRuby interop)"
-elsif truffle_java_loaded
-  "Java (via TruffleRuby Polyglot)"
-elsif native_loaded
-  "Rust (via Magnus FFI)"
-else
-  "Pure Ruby"
-end
+# Whichever tier was prepended last answers; ask the method lookup, not a guess.
+TIERS = {
+  'MatryoshkaDemo::NativeSpeedup::ClassMethods' => 'Rust (magnus)',
+  'MatryoshkaDemo::JvmSpeedup::ClassMethods' => 'Java (JRuby interop)',
+  'MatryoshkaDemo::TruffleSpeedup::ClassMethods' => 'Java (TruffleRuby Polyglot)'
+}.freeze
+answering = MatryoshkaDemo::PrimeCounter.singleton_class.ancestors.first
+backend = TIERS.fetch(answering.name.to_s, 'Pure Ruby')
 
 puts "Ruby: #{RUBY_ENGINE} #{RUBY_VERSION}"
 puts "Backend: #{backend}"

@@ -14,9 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - ruby: '3.4'
+          - ruby: '4.0'
             backend: 'rust'
           - ruby: '3.4'
+            backend: 'rust'
+          - ruby: '4.0'
             backend: 'pure-ruby'
           - ruby: 'jruby'
             backend: 'java'
@@ -41,7 +43,9 @@ jobs:
 
       - name: Set up Rust (Rust backend only)
         if: matrix.backend == 'rust'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99'
 
       - name: Install dependencies
         working-directory: demo
@@ -52,10 +56,16 @@ jobs:
         working-directory: demo
         run: rake compile
 
+      - name: Compile JVM tier (JRuby only)
+        if: matrix.backend == 'java'
+        working-directory: demo
+        run: rake compile:jvm
+
       - name: Run tests
         working-directory: demo
         env:
           DISABLE_MATRYOSHKADEMO_NATIVE: ${{ matrix.backend == 'pure-ruby' && '1' || '' }}
+          REQUIRE_NATIVE: ${{ matrix.backend == 'rust' && '1' || '' }}
         run: rake test
 
       - name: Run benchmark
