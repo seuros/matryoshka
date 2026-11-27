@@ -7,7 +7,7 @@
 return unless RUBY_ENGINE == 'truffleruby'
 
 # Check if Java speedup is explicitly disabled
-if ENV['DISABLE_MATRYOSHKA_NATIVE'] || ENV['DISABLE_MATRYOSHKADEMO_NATIVE']
+if !ENV.fetch('DISABLE_MATRYOSHKA_NATIVE', '').empty? || !ENV.fetch('DISABLE_MATRYOSHKADEMO_NATIVE', '').empty?
   return
 end
 
@@ -45,7 +45,7 @@ begin
       PrimeCounter.prepend(TruffleSpeedup)
 
       # Debug: confirm TruffleRuby Java backend loaded
-      if ENV['DEBUG_MATRYOSHKA']
+      unless ENV.fetch('DEBUG_MATRYOSHKA', '').empty?
         warn "MatryoshkaDemo: TruffleRuby Java backend loaded (Polyglot)"
       end
     end
@@ -54,7 +54,7 @@ begin
 rescue LoadError, NameError => e
   # Polyglot not available or Java class not found
   # Silently fall back to pure Ruby
-  if ENV['DEBUG_MATRYOSHKA']
+  unless ENV.fetch('DEBUG_MATRYOSHKA', '').empty?
     warn "MatryoshkaDemo: TruffleRuby Java backend failed to load: #{e.message}"
     warn "Falling back to pure Ruby"
   end

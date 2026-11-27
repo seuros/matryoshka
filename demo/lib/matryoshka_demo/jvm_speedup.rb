@@ -7,7 +7,7 @@
 return unless RUBY_ENGINE == 'jruby'
 
 # Check if JVM speedup is explicitly disabled
-if ENV['DISABLE_MATRYOSHKA_NATIVE'] || ENV['DISABLE_MATRYOSHKADEMO_NATIVE']
+if !ENV.fetch('DISABLE_MATRYOSHKA_NATIVE', '').empty? || !ENV.fetch('DISABLE_MATRYOSHKADEMO_NATIVE', '').empty?
   return
 end
 
@@ -51,7 +51,7 @@ begin
     PrimeCounter.prepend(JvmSpeedup)
 
     # Debug: confirm JVM backend loaded
-    if ENV['DEBUG_MATRYOSHKA']
+    unless ENV.fetch('DEBUG_MATRYOSHKA', '').empty?
       warn "MatryoshkaDemo: JVM backend loaded (JRuby)"
     end
   end
@@ -59,7 +59,7 @@ begin
 rescue LoadError, NameError => e
   # Java class not found or compilation failed
   # Silently fall back to pure Ruby
-  if ENV['DEBUG_MATRYOSHKA']
+  unless ENV.fetch('DEBUG_MATRYOSHKA', '').empty?
     warn "MatryoshkaDemo: JVM backend failed to load: #{e.message}"
     warn "Falling back to pure Ruby"
   end

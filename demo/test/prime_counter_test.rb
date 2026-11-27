@@ -106,8 +106,9 @@ end
 
 class BackendTest < Minitest::Test
   def test_native_tier_loaded_when_required
-    skip 'set REQUIRE_NATIVE=1 to assert the Rust tier' unless ENV['REQUIRE_NATIVE']
-    assert MatryoshkaDemo.native?, 'expected the Rust tier'
+    skip 'set REQUIRE_NATIVE=1 to assert the Rust tier' if ENV.fetch('REQUIRE_NATIVE', '').empty?
+    why = MatryoshkaDemo.const_defined?(:NATIVE_LOAD_ERROR) ? MatryoshkaDemo::NATIVE_LOAD_ERROR : 'loaded but not prepended, or disabled by env'
+    assert MatryoshkaDemo.native?, "expected the Rust tier: #{why}"
   end
 end
 
