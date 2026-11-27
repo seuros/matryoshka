@@ -16,8 +16,6 @@ jobs:
         include:
           - ruby: '4.0'
             backend: 'rust'
-          - ruby: '3.4'
-            backend: 'rust'
           - ruby: '4.0'
             backend: 'pure-ruby'
           - ruby: 'jruby'

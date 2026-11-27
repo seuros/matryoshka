@@ -367,7 +367,7 @@ gem push matryoshka_demo-0.1.0.gem
 ```
 
 ```ruby
-spec.required_ruby_version = '>= 3.4'
+spec.required_ruby_version = '>= 4.0'
 spec.extensions = ['ext/matryoshka_demo_native/extconf.rb'] unless %w[jruby truffleruby].include?(RUBY_ENGINE)
 spec.add_development_dependency 'rb_sys', '~> 0.9'
 ```

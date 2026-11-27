@@ -12,7 +12,7 @@ Gem::Specification.new do |spec|
   spec.description = 'Prime counter with a pure Ruby tier and an optional Rust tier that raise and answer identically'
   spec.homepage = 'https://github.com/seuros/matryoshka_gem'
   spec.license = 'MIT'
-  spec.required_ruby_version = '>= 3.4'
+  spec.required_ruby_version = '>= 4.0'
 
   spec.files = Dir.glob(%w[
     lib/**/*.rb
