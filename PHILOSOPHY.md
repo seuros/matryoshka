@@ -21,9 +21,11 @@ Traditional solutions force you to choose: Ruby's expressiveness OR Rust's perfo
 
 **Matryoshka patterns** let you have both by maintaining **conceptual identity across different forms**.
 
-### Two Patterns, One Philosophy
+### Three Shapes, One Philosophy
 
-**1. FFI Hybrid** - Nested dolls (Ruby wraps Rust)
+**1. FFI Hybrid** - Nested dolls (Ruby wraps Rust, and can stand alone)
+
+**1b. Hardened Boundary** - The same nesting with the fallback removed: the inner doll is the only one that decides, and the middle doll ([`matryona-machines`](https://github.com/seuros/matryona_machines)) guards it. See [HARDENED_BOUNDARY.md](HARDENED_BOUNDARY.md).
 
 ```mermaid
 flowchart TD
@@ -53,7 +55,7 @@ graph LR
     style RustCrate fill:#d35400,color:#fff
 ```
 
-Both patterns share core principles:
+All three share core principles:
 - **Conceptual parity** (same design, different expression)
 - **Educational value** (Ruby devs learn Rust accidentally)
 - **Independent utility** (Rust crate is a real library, not just extension code)
@@ -117,7 +119,7 @@ You're building IoT/embedded systems (ESP32, STM32, etc.). You need the **same l
 1. **No garbage collector** - Rust uses compile-time ownership. Zero GC overhead, zero pause times, no runtime conflicts with Ruby's GC.
 2. **Crates are real libraries** - Publishable, reusable, independent
 3. **Natural structure** - `ext/gem_native/core/` is a proper crate
-4. **Magnus FFI** - Seamless Ruby ↔ Rust bridge
+4. **magnus + matryona** - A safe Ruby ↔ Rust bridge, with the boundary rules written once
 5. **`no_std` support** - Compiles to ESP32 out of the box
 
 **Result:** Rust + Ruby is what Go + Ruby tried to be.
@@ -126,29 +128,29 @@ You're building IoT/embedded systems (ESP32, STM32, etc.). You need the **same l
 
 ## Core Principles
 
-### 1. Performance is Optional, Not Required
+### 1. Performance is Optional (in an FFI Hybrid)
 
 **Traditional thinking:**
 "This is slow, I must rewrite it in Rust/C."
 
 **Matryoshka thinking:**
-"This works at 1x speed. At 65x speed, it's amazing. But if Rust isn't available, 1x is still acceptable."
+"This works at 1x. At 20x it's great. If the native tier can't load, 1x is
+still correct."
 
-**Why this matters:**
-- Native extension unavailable? Pure Ruby fallback (Magnus uses C extensions, unsupported by JRuby)
-- Cargo missing? No problem (graceful fallback)
-- Development speed prioritized over runtime speed
+In an [FFI Hybrid](FFI_HYBRID.md) gem the native tier is an accelerator:
 
-**Example (ChronoMachines):**
 ```ruby
-# This code ALWAYS works
-ChronoMachines.retry(max_attempts: 5) { risky_operation }
-
-# Under the hood:
-# - JRuby: Pure Ruby (1x speed)
-# - CRuby + Cargo: Rust FFI (65x speed)
-# - User sees identical behavior
+MatryoshkaDemo.count_primes(1_000_000) # always 78498
+# CRuby + Cargo:  Rust tier, ~4 ms
+# JRuby:          Java tier, ~5 ms hot
+# TruffleRuby:    pure Ruby on GraalVM, ~15 ms hot
+# CRuby, no Cargo: pure Ruby, ~84 ms
 ```
+
+The [Hardened Boundary](HARDENED_BOUNDARY.md) gives this up on purpose. When
+the native side holds state and refuses operations, a second implementation
+is a second source of truth, and the Ruby copy is the one that drifts. Speed
+stops being optional when correctness lives in one place.
 
 ---
 
@@ -173,12 +175,21 @@ ChronoMachines.retry(max_attempts: 5) { risky_operation }
 // 2. Pure Rust projects (as crate dependency)
 // 3. ESP32 firmware (no_std)
 
-pub fn calculate_delay(&self, attempt: u8, jitter: f64) -> u64 {
-    let exp = attempt.saturating_sub(1) as i32;
-    let base = self.base_delay_ms as f64 * self.multiplier.powi(exp);
-    base.min(self.max_delay_ms as f64) as u64
+// chrono_machines core, strategy.rs
+/// The hold-off after failure number `attempt`, jittered by `draw`.
+pub fn delay(&self, attempt: NonZeroU8, draw: u64) -> Duration {
+    let factor = power(self.multiplier, attempt.get() - 1); // `f64::powi` lives in std
+    jittered(scaled(self.base, factor, self.max), self.jitter, draw)
 }
 ```
+
+`draw` is the caller's random number: the core owns no RNG and reads no
+clock, so firmware, tests and the gem each supply their own. `power` is
+exponentiation by squaring, because `no_std` has no `powi`; `scaled` caps
+instead of calling `Duration::mul_f64`, which panics on overflow.
+
+Spans are `core::time::Duration` (Integer nanoseconds on the Ruby side),
+never `f64` seconds or a bare `u64` in "the caller's unit".
 
 **No C. No duplication. Just Rust.**
 
@@ -192,19 +203,22 @@ By **intentionally mirroring** Ruby idioms in Rust, developers learn Rust as a s
 
 **Ruby:**
 ```ruby
-def calculate_delay(attempts)
-  base = @base_delay * (@multiplier ** (attempts - 1))
-  [base, @max_delay].min * (1 + rand)
+def calculate_delay(attempts, draw)
+  base = @base_delay * (@multiplier**[attempts - 1, 0].max)
+  [base, @max_delay].min * (1 + draw)
 end
 ```
 
-**Rust (intentionally similar):**
+**Rust (intentionally similar; uses `std` for `powi`):**
 ```rust
-fn calculate_delay(&self, attempts: u8) -> f64 {
-    let base = self.base_delay * self.multiplier.powi((attempts - 1) as i32);
-    base.min(self.max_delay) * (1.0 + rng.gen())
+fn calculate_delay(&self, attempts: u8, draw: f64) -> f64 {
+    let base = self.base_delay * self.multiplier.powi(i32::from(attempts.saturating_sub(1)));
+    base.min(self.max_delay) * (1.0 + draw)
 }
 ```
+
+(The random draw becomes a parameter: a core that calls an RNG can't be
+tested deterministically or run on a chip without one.)
 
 **What you learn in 30 seconds:**
 - `let` = variable binding
@@ -322,6 +336,47 @@ chrono_machines gem
 
 **One library. Five targets. Zero duplication.**
 
+### 6. The Core Decides, the Boundary Guards
+
+The inner doll makes every decision and nothing else does. The middle doll
+(the binding) only makes sure what reaches the core is what it claims to be,
+and that what leaves it is not lost on the way out:
+
+- **Exact classes, native reads.** A value from Ruby is checked for its
+  exact class and its fields read from the struct, never through methods a
+  caller can redefine.
+- **No coercion.** `2.5` is not an Integer. `to_int`, `to_f`, `to_str` never
+  run. `as` casts never truncate.
+- **Refusals change nothing.** A refusal is a Symbol and a core left exactly
+  as it was, proven against a clone in the core's tests.
+- **Nothing is lost.** An answer that needs Ruby code to build is built from
+  a copy and kept only if the receiver didn't change meanwhile.
+
+Writing these by hand in every gem is how they drift. They live once, in
+[`matryona-machines`](https://github.com/seuros/matryona_machines); see
+[HARDENED_BOUNDARY.md](HARDENED_BOUNDARY.md).
+
+---
+
+## The Price: Rust Kills Observability
+
+In pure Ruby, any decision is one `binding.irb` away: stop inside the
+method, look at every local, call things, try a fix. Once the decision moves
+into a Rust core, that's gone. The Ruby side sees arguments go in and an
+answer come out; what happened in between is compiled code irb can't enter.
+
+This is a real cost, and it's why speed alone is a bad reason to port:
+
+- **Already fast enough?** Keep it Ruby. state_machines stayed Ruby for
+  exactly this reason ([MIRROR_API.md](MIRROR_API.md#why-two-implementations-on-purpose)).
+- **FFI Hybrid keeps the escape hatch.** `DISABLE_MATRYOSHKA_NATIVE=1`
+  routes every call to the Ruby tier, where `binding.irb` works. Because the
+  differential test keeps both tiers identical, what you learn there holds
+  for the Rust tier too.
+- **Hardened Boundary gives it up.** Plan for that before
+  [stage 3](MIGRATION.md#stage-3-drop-the-ruby-tier-hardened-boundary),
+  which lists what replaces it.
+
 ---
 
 ## When to Use Each Pattern
@@ -345,6 +400,23 @@ chrono_machines gem
 - ❌ Network-bound tasks (latency dominates CPU)
 - ❌ Pure metaprogramming (ActiveSupport)
 - ❌ Simple wrappers (no compute work)
+
+---
+
+### Hardened Boundary Pattern
+
+**Use when:**
+- ✅ The native side holds state across calls (engines, ledgers, pools)
+- ✅ It returns value objects that come back in later calls
+- ✅ Operations refuse, and a refusal must provably change nothing
+- ✅ The core is shared with firmware or services: one source of truth
+
+**Examples:** retry and backoff runtimes, leases and fencing tokens, rate
+limiters, circuit breakers, schedulers: the `*_machines` fleet.
+
+**Don't use when:**
+- ❌ JRuby/TruffleRuby support or toolchain-free installs are required
+  (use FFI Hybrid, keep the native side stateless)
 
 ---
 
@@ -376,7 +448,7 @@ A Matryoshka gem/crate is successful when:
 ### Technical Metrics
 1. **Performance:** ≥10x speedup on hot paths (FFI Hybrid)
 2. **Portability:** Compiles to `no_std` targets (FFI Hybrid core)
-3. **Fallback:** Works on JRuby/unsupported platforms (graceful degradation)
+3. **Parity:** FFI Hybrid tiers raise and answer identically (one test suite, every tier); a Hardened Boundary binding refuses every forged value
 4. **Readability:** Ruby dev can read Rust without docs (~40% syntax coverage)
 5. **Independence:** Rust crate has value outside Ruby ecosystem
 
@@ -423,37 +495,38 @@ pub fn process(ruby_array: Vec<VALUE>) -> VALUE { ... }
 
 **Good:**
 ```rust
-// ✅ Generic Rust in core
-pub fn process<T>(items: &[T]) -> Vec<T> { ... }
+// ✅ Plain Rust in core
+pub fn process(items: &[&[u8]]) -> Vec<usize> { ... }
 
-// ✅ FFI layer handles Ruby conversion
-#[magnus::wrap]
-fn process_ruby(ruby_array: RArray) -> RArray {
-    let items: Vec<String> = ruby_array.to_vec()?;
-    let results = core::process(&items);
-    RArray::from_vec(results)
+// ✅ The binding reads Ruby values natively and converts on the way in
+fn process(ruby: &Ruby, items: Value) -> Result<RArray, Error> {
+    let items = exact_array(ruby, items, "items must be an Array")?; // no Array subclass, no to_a
+    let bytes = items
+        .into_iter()
+        .map(|item| matryona_machines::ruby::bytes(item, "item"))   // exactly a String, no to_str
+        .collect::<Result<Vec<_>, _>>()?;
+    let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    Ok(ruby.ary_from_vec(core::process(&slices)))
 }
 ```
 
-### 4. Ignoring the Fallback
-**Don't** make the Rust version mandatory. Pure Ruby must work.
+### 4. A Fallback That Hides a Broken Build
 
-**Bad:**
-```ruby
-# ❌ Fails if native extension missing
-require 'my_gem_native/my_gem_native'  # LoadError on JRuby
-```
+In an FFI Hybrid gem the pure Ruby tier must work, so `require` of the
+extension sits behind `rescue LoadError`. The trap: a native build that
+broke last week is a green test run on the slow tier.
 
-**Good:**
 ```ruby
-# ✅ Graceful fallback
-begin
-  require 'my_gem_native/my_gem_native'
-  NATIVE_AVAILABLE = true
-rescue LoadError
-  NATIVE_AVAILABLE = false
+# ✅ CI asserts which tier answered
+def test_native_tier_loaded_when_required
+  skip unless ENV['REQUIRE_NATIVE']
+  assert MatryoshkaDemo.native?
 end
 ```
+
+And the opposite trap in a Hardened Boundary gem: adding a "just in case"
+Ruby fallback. That is a second implementation of a stateful decision, with
+none of the boundary checks. Fail loudly instead.
 
 ---
 
@@ -461,20 +534,27 @@ end
 
 ### Case Study: ChronoMachines
 
-**Problem:** Retry logic with exponential backoff is called thousands of times per second.
+**Started as an FFI Hybrid.** Retry delay math in Ruby, a Rust tier 65x
+faster, pure Ruby fallback for JRuby. Good fit: a pure function of a few
+numbers.
 
-**Ruby implementation:** ~0.01ms per calculation
-**Rust implementation:** ~0.00015ms per calculation
-**Speedup:** 65x
+**Then it grew state.** A failure-streak counter that refuses once the
+attempt budget is spent, deadline budgets from `deadline_machines`, typed
+backoff shapes. At that point the Ruby fallback was a second implementation
+of a stateful decision, and the float-seconds API was losing precision.
 
-**But the value isn't just speed:**
+**Now it's a Hardened Boundary.** Ruby >= 4.0, native required, every span
+Integer nanoseconds, a `no_std` core that reads no clock and owns no RNG,
+classes pinned and arguments read through matryona:
 
-1. **Portability:** Same retry logic now runs on ESP32 (IoT devices)
-2. **Learning:** Ruby devs learn Rust by reading the port
-3. **Independence:** `chrono-machines` crate used in pure Rust projects
-4. **Reliability:** Fallback works on JRuby (enterprise compatibility)
+```ruby
+MS = 1_000_000
+BACKOFF = ChronoMachines::Exponential.new(100 * MS, 2.0, 10_000 * MS, 1.0)
+ChronoMachines.retry(BACKOFF, 5, retryable: [Timeout::Error]) { risky_operation }
+```
 
-**Result:** One design, multiple benefits.
+**Lesson:** the pattern is a property of what the native side *does*, not of
+the gem. Move tiers when that changes; don't carry a fallback out of habit.
 
 ---
 
@@ -504,7 +584,7 @@ Matryoshka isn't just about performance. It's about:
 1. **Polyglot learning** - Understanding new languages through familiar patterns
 2. **Code reuse** - Write once, use everywhere (server, embedded, CLI)
 3. **Ecosystem bridges** - Ruby gems that are also Rust crates
-4. **Graceful degradation** - Fast when possible, correct always
+4. **One source of truth** - The core decides; every other layer carries its answer
 5. **Community building** - Ruby devs learning Rust, Rust devs learning Ruby
 
 **The goal:** Make systems programming accessible to Ruby developers without sacrificing Ruby's expressiveness.
@@ -515,11 +595,12 @@ Matryoshka isn't just about performance. It's about:
 
 ## Next Steps
 
-1. **Understand the patterns** → [FFI_HYBRID.md](FFI_HYBRID.md) and [MIRROR_API.md](MIRROR_API.md)
+0. **Plan the road** → [MIGRATION.md](MIGRATION.md): Ruby → Rust in shippable stages
+1. **Understand the patterns** → [FFI_HYBRID.md](FFI_HYBRID.md), [HARDENED_BOUNDARY.md](HARDENED_BOUNDARY.md) and [MIRROR_API.md](MIRROR_API.md)
 2. **Learn Rust syntax** → [SYNTAX.md](SYNTAX.md)
-3. **Study examples** → `examples/` directory
-4. **Build something** → Use templates to start your own gem
+3. **Study the demo** → [demo/](demo/) (FFI Hybrid), [chrono_machines](https://github.com/seuros/chrono_machines) and [lease_machines](https://github.com/seuros/lease_machines) (Hardened Boundary)
+4. **Build something** → copy the demo's layout, or a fleet gem's
 
-**Remember:** Start with Ruby. Measure. Optimize hot paths. Keep it readable. Ship with fallbacks.
+**Remember:** Start with Ruby. Measure. Port what's hot. Keep it readable. Let the core decide and the boundary guard.
 
 **Welcome to Matryoshka.**

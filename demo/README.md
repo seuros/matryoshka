@@ -1,160 +1,75 @@
-# MatryoshkaDemo - Prime Counter
+# MatryoshkaDemo
 
-Demo gem showcasing the **Matryoshka FFI Hybrid pattern**.
-
-## What It Does
-
-Counts prime numbers using Sieve of Eratosthenes:
-- **Pure Ruby implementation** (fallback, works everywhere)
-- **Optional Rust FFI speedup** (50-100x faster when available)
-- **Graceful degradation** (no Cargo? No problem)
-
-## Installation
-
-```bash
-cd demo
-bundle install
-```
-
-## Usage
+A prime counter built as an [FFI Hybrid](../FFI_HYBRID.md) gem: a pure Ruby
+tier that answers everywhere, a Rust tier that answers on CRuby, a JVM tier
+for JRuby. Same API, same errors, same answers from every tier.
 
 ```ruby
 require 'matryoshka_demo'
 
-# Count primes up to N
-MatryoshkaDemo.count_primes(1_000_000)
-# => 78498
-
-# Find the nth prime
-MatryoshkaDemo.nth_prime(1000)
-# => 7919
+MatryoshkaDemo.count_primes(1_000_000) # => 78498
+MatryoshkaDemo.nth_prime(1000)         # => 7919
+MatryoshkaDemo.nth_prime(0)            # => nil
+MatryoshkaDemo.count_primes(2.5)       # TypeError: limit must be an Integer
+MatryoshkaDemo.count_primes(2**33)     # RangeError: limit must be in -9223372036854775808..=4294967296
+MatryoshkaDemo.nth_prime(10**8)        # RangeError: n must be in -9223372036854775808..=79536431
+MatryoshkaDemo.native?                 # => true when the Rust tier answers
 ```
 
-## Disabling Native Extension
+## Layout
 
-Use environment variables to force pure Ruby:
+```
+lib/matryoshka_demo/prime_counter.rb    pure Ruby tier, and the argument contract
+lib/matryoshka_demo/native_speedup.rb   prepends the Rust tier if it loads
+lib/matryoshka_demo/jvm_speedup.rb      prepends the Java tier on JRuby
+ext/matryoshka_demo_native/core/        no_std sieve, no Ruby types (a real crate)
+ext/matryoshka_demo_native/ffi/         magnus 0.9 + matryona-machines readers
+ext/jvm/                                Java port for JRuby
+```
+
+## Bounded by design
+
+The sieve's size comes from the caller, so it is checked before anything is
+allocated. `limit` goes up to `MAX_LIMIT` = 2^32 (a 512 MiB bitset on the
+Rust and Java tiers). `n` goes up to `MAX_N` = 79,536,431, the last `n` whose
+sieve fits under that. Every tier computes both from the same integers
+(`upper_bound(n) = n * bit_length(n) * 2`) and raises the same `RangeError`.
+The Rust core allocates with `try_reserve_exact`, so an allocator that says
+no is a `NoMemoryError`, not an abort.
+
+Before this, `count_primes(2**62)` on the Rust tier asked for 2^59 bytes and
+the allocation failure aborted the Ruby process, and `nth_prime` sized its
+sieve with an unchecked multiplication that wrapped.
+
+The `ffi` crate is the whole middle doll:
+
+```rust
+fn count_primes(ruby: &Ruby, limit: Value) -> Result<u64, Error> {
+    let limit = integer_in(limit, "limit", i64::MIN..=ceiling(MAX_LIMIT))?; // exactly an Integer, bounded
+    let Ok(limit) = u64::try_from(limit) else { return Ok(0) };             // negatives: no primes
+    matryoshka_demo_core::count_primes(limit).map_err(|refusal| raise(ruby, refusal))
+}
+```
+
+No `as` casts, no `to_int`, no `unsafe`. The pure Ruby tier raises the same
+`TypeError`/`RangeError` text, so the test suite cannot tell the tiers apart.
+
+## Build and test
 
 ```bash
-# Disable ALL matryoshka gems
-DISABLE_MATRYOSHKA_NATIVE=1 ruby script.rb
-
-# Disable only this gem
-DISABLE_MATRYOSHKADEMO_NATIVE=1 ruby script.rb
-
-# Useful for:
-# - Testing pure Ruby fallback
-# - Debugging native extension issues
-# - Benchmarking comparison
+bundle install
+bundle exec rake compile                                # copies the bundle into lib/
+bundle exec rake compile:jvm                            # JRuby: builds ext/jvm/classes
+REQUIRE_NATIVE=1 bundle exec rake test                  # fails if the Rust tier did not load
+DISABLE_MATRYOSHKA_NATIVE=1 bundle exec rake test       # pure Ruby tier
+bundle exec rake bench
 ```
 
-## Testing
+`DISABLE_MATRYOSHKA_NATIVE` turns off every matryoshka gem's native tier,
+`DISABLE_MATRYOSHKADEMO_NATIVE` only this one's.
 
-```bash
-# Test pure Ruby (no native extension)
-ruby test/prime_counter_test.rb
+## Numbers
 
-# Run all tests
-rake test
-```
-
-## Benchmarking
-
-```bash
-# With Rust FFI (after compiling)
-rake compile
-ruby test/benchmark.rb
-
-# Pure Ruby only (using env var)
-DISABLE_MATRYOSHKADEMO_NATIVE=1 ruby test/benchmark.rb
-
-# Compare both
-ruby test/benchmark.rb
-DISABLE_MATRYOSHKADEMO_NATIVE=1 ruby test/benchmark.rb
-```
-
-## Benchmark Results
-
-**Complete performance comparison across all Ruby implementations** (counting primes up to 1,000,000):
-
-### Cold Start vs Hot Performance
-
-| Implementation | Backend | Cold Start | Hot (after warmup) | JIT Speedup |
-|----------------|---------|------------|-------------------|-------------|
-| **CRuby 3.4.7** | Rust (Magnus) | 3.42ms | 3.42ms | 1.0x |
-| **JRuby 10.0.2.0** | Java (native) | 22.02ms | **5.39ms** | **4.09x** |
-| **TruffleRuby 25.0** | Pure Ruby (GraalVM JIT) | 174.05ms | **14.48ms** | **12.02x** 🔥 |
-| **CRuby 3.4.7** | Pure Ruby | 107.79ms | 104.74ms | 1.03x |
-| **JRuby 10.0.2.0** | Pure Ruby | 348.05ms | 296.47ms | 1.17x |
-
-### Performance vs CRuby + Rust (Baseline)
-
-| Backend | Performance (hot) | vs CRuby+Rust | Speedup vs Pure Ruby |
-|---------|-------------------|---------------|----------------------|
-| **CRuby + Rust** | 3.42ms | Baseline ⚡ | 30.6x faster |
-| **JRuby + Java** | 5.39ms | 1.58x slower | 55x faster |
-| **TruffleRuby + GraalVM JIT** | 14.48ms | 4.23x slower | 7.2x faster |
-
-### Key Findings
-
-✅ **CRuby + Rust = Lowest latency** (3.42ms, no warmup needed)
-- Native code, predictable performance
-- Full Magnus support for Ruby C API
-
-✅ **JRuby + Java = Excellent JVM performance** (5.39ms hot)
-- 4x speedup after JIT warmup
-- Only 58% slower than Rust
-- Native Java interop (no FFI overhead)
-
-✅ **TruffleRuby GraalVM JIT = Amazing pure Ruby** (14.48ms hot)
-- 12x speedup after warmup!
-- 7.2x faster than CRuby pure Ruby
-- No C extensions needed
-
-**Pattern Success:** Each Ruby implementation gets optimal backend, all within 4.2x of each other when warm! 🎯
-
-## Ruby Implementation Compatibility
-
-### Backend Support Matrix
-
-| Implementation | Magnus (Rust) | Java Backend | Pure Ruby | Best Choice |
-|----------------|---------------|--------------|-----------|-------------|
-| **CRuby 3.0+** | ✅ Yes | N/A | ✅ Yes | Rust (3.42ms) |
-| **JRuby 10.0+** | ❌ No | ✅ Yes | ✅ Yes | Java (5.39ms hot) |
-| **TruffleRuby 25.0+** | ❌ No | ⚠️ JVM only | ✅ Yes | Pure Ruby (14.48ms hot) |
-
-### Why Magnus Doesn't Work
-
-**JRuby:**
-- `ruby.h` is intentional stub: `#error JRuby does not support native extensions`
-- By design - JVM-based, no native Ruby VM
-- Solution: Use Java backend (included in this demo)
-
-**TruffleRuby:**
-- Incomplete Ruby C API (missing `rb_bug`, `RBasic.flags`, etc.)
-- GraalVM Native build lacks JVM polyglot
-- Solution: Pure Ruby with GraalVM JIT is fast enough!
-
-## Architecture
-
-```
-Pure Ruby ────────┐
-                  ├──> Public API
-Rust FFI ─────────┘
-(optional)
-```
-
-**Fallback chain:**
-1. Try loading native extension
-2. If fails → use pure Ruby
-3. User sees identical API
-
-## Pattern Demonstration
-
-This demo shows:
-- ✅ Pure Ruby baseline (works everywhere)
-- ✅ Dramatic Rust speedup (50-100x)
-- ✅ Graceful fallback (LoadError handling)
-- ✅ Simple algorithm (easy to understand)
-- ✅ Side-by-side comparison (Ruby vs Rust)
-
-See [../FFI_HYBRID.md](../FFI_HYBRID.md) for the full pattern guide.
+CRuby 4.0.10: `count_primes` ~20x, `nth_prime` ~11x over pure Ruby.
+Per-implementation results and why magnus builds only on CRuby:
+[IMPLEMENTATIONS.md](IMPLEMENTATIONS.md).

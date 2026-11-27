@@ -2,6 +2,9 @@
 
 **Parallel Ruby and Rust implementations with 90%+ conceptual parity, NO FFI integration.**
 
+Not a migration stage: nothing here is waiting to be ported. The two
+implementations exist to make each other better.
+
 ---
 
 ## Overview
@@ -35,6 +38,41 @@ graph LR
 
 ---
 
+## Why two implementations, on purpose
+
+state_machines (Ruby) and state-machines-rs were built by porting back and
+forth, and each port improved the other:
+
+- **Rust hardens the algorithm.** Porting a feature into typestate forces
+  every hole into the open: a transition from a state that can't exist, a
+  guard whose failure path was never defined, a callback that could see
+  half-applied state. The compiler won't accept "it's fine in practice". The
+  fix goes back into the Ruby gem.
+- **Ruby designs the syntax.** A DSL is tried in irb in minutes and reshaped
+  until it reads well. The Rust macro then aims at a syntax already proven
+  pleasant, instead of whatever was easiest to parse.
+
+```mermaid
+flowchart LR
+    R["Ruby gem<br/>design the DSL in irb"] -->|port| S["Rust crate<br/>compiler finds the holes"]
+    S -->|fix the algorithm| R
+    R -->|better syntax| S
+    style R fill:#c0392b,color:#fff
+    style S fill:#d35400,color:#fff
+```
+
+**Why not FFI the Ruby gem onto the Rust core?** Nothing to gain and two
+things to lose:
+
+- **It's already fast.** A transition is a hash lookup and a few method
+  calls. A native call per transition would add boundary cost, not remove
+  any.
+- **It would kill observability.** Today you can drop `binding.irb` into a
+  guard or callback and inspect everything. Behind a Rust core, the decision
+  happens where irb can't follow (see [PHILOSOPHY.md](PHILOSOPHY.md#the-price-rust-kills-observability)).
+
+---
+
 ## When to Use
 
 ### ✅ Perfect For
@@ -47,8 +85,8 @@ graph LR
 
 ### ❌ Don't Use For
 
-- **Identical algorithms** (use FFI Hybrid instead)
-- **Simple speedups** (FFI is easier)
+- **A hot path that really is slow in Ruby** (use FFI Hybrid instead)
+- **A decision that must have one source of truth** (Hardened Boundary)
 - **Can't maintain parity** (divergent features over time)
 
 ---
@@ -613,8 +651,9 @@ fn test_ignition_transitions_to_idling() {
 
 **Stats:**
 - 90%+ feature parity
-- Ruby: 7,050 LOC (OOP + metaprogramming)
-- Rust: 39,711 LOC (macro generation + type system)
+- Ruby: ~8,500 lines in `lib/` (OOP + metaprogramming)
+- Rust: ~23,000 lines of library code, ~44,000 with tests and examples (macro generation + type system)
+- (counted 2026-11-27)
 - Same DSL feel, different enforcement
 
 **Ruby strengths:**
@@ -776,13 +815,14 @@ let sensor = Sensor::new(());
 let sensor = sensor.activate().unwrap();
 ```
 
-**Same state machine logic, two targets, zero code duplication.**
+**One design, two implementations, each in its own idiom.** That is
+duplication, deliberately: it's what lets each one check the other.
 
 ---
 
 ## Next Steps
 
-1. Study Ruby implementation to understand API
+1. Shape the API in Ruby, in irb, until it reads well
 2. Design Rust types that mirror Ruby classes
 3. Implement Rust macro to generate code
 4. Maintain test parity (same tests, different assertions)

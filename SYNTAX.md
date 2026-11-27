@@ -166,11 +166,14 @@ fn parse(input: &str) -> Option<i32> {
     if input.is_empty() {
         return None;
     }
-    Some(input.parse().unwrap())
+    input.parse().ok()
 }
 ```
 
-**Note:** Rust uses `Option<T>` instead of `nil`
+**Note:** Rust uses `Option<T>` instead of `nil`. `.ok()` turns a failed
+parse into `None`; `.unwrap()` would panic on `"abc"`, and a panic inside a
+Ruby extension surfaces as `fatal`, which `rescue` cannot catch. Ruby's
+`"abc".to_i` quietly answers `0`; Rust makes you decide.
 
 ---
 
@@ -638,7 +641,19 @@ let capped = result.min(max);
 - `**` → `.powi()` (integer exponent) or `.powf()` (float)
 - `[a, b].min` → `a.min(b)`
 
-**Everything else identical!** (`+`, `-`, `*`, `/`, `%`)
+**What is not identical: overflow.** Ruby Integers grow forever; Rust's
+`u8`/`u32`/`u64` don't. `255_u8 + 1` panics in debug builds and wraps to `0`
+in release. Say what you want at the edge:
+
+| Ruby | Rust |
+|------|------|
+| `a - b` (may go negative) | `a.saturating_sub(b)` (stops at 0), `a.checked_sub(b)` (`None` on underflow) |
+| `n.to_i` from a wider number | `u8::try_from(n)` (`Err` if it doesn't fit), never `n as u8` (truncates 256 to 0) |
+| seconds as a Float | `core::time::Duration` (Integer nanoseconds across the Ruby boundary) |
+
+**And not everything is in `core`.** `powi`, `powf`, `sqrt`, `ln` live in
+`std`. A `no_std` core writes exponentiation by squaring (chrono_machines'
+`span::power`, eight lines) or depends on `libm`.
 
 ---
 
@@ -788,27 +803,23 @@ After porting 3-4 methods, you'll understand:
 ### Ruby
 
 ```ruby
-class RetryPolicy
-  def initialize(max_attempts:, base_delay:, multiplier:)
-    @max_attempts = max_attempts
-    @base_delay = base_delay
-    @multiplier = multiplier
+MS = 1_000_000 # nanoseconds
+
+RetryPolicy = Data.define(:max_attempts, :base_delay, :multiplier) do
+  def calculate_delay(attempt, draw)
+    return 0 if attempt >= max_attempts
+
+    base = base_delay * (multiplier**[attempt - 1, 0].max)
+    (base * (1 + draw)).to_i
   end
 
-  def calculate_delay(attempt)
-    return 0 if attempt >= @max_attempts
-
-    base = @base_delay * (@multiplier ** (attempt - 1))
-    base * (1 + rand)
-  end
-
-  def should_retry?(attempt)
-    attempt < @max_attempts
+  def retry?(attempt)
+    attempt < max_attempts
   end
 end
 
-policy = RetryPolicy.new(max_attempts: 5, base_delay: 0.1, multiplier: 2.0)
-delay = policy.calculate_delay(3)
+policy = RetryPolicy.new(5, 100 * MS, 2.0)
+delay = policy.calculate_delay(3, rand) # Integer nanoseconds
 ```
 
 ---
@@ -816,50 +827,52 @@ delay = policy.calculate_delay(3)
 ### Rust
 
 ```rust
+use core::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct RetryPolicy {
     max_attempts: u8,
-    base_delay: f64,
+    base_delay: Duration,
     multiplier: f64,
 }
 
 impl RetryPolicy {
-    fn new(max_attempts: u8, base_delay: f64, multiplier: f64) -> Self {
-        Self {
-            max_attempts,
-            base_delay,
-            multiplier,
-        }
+    const fn new(max_attempts: u8, base_delay: Duration, multiplier: f64) -> Self {
+        Self { max_attempts, base_delay, multiplier }
     }
 
-    fn calculate_delay(&self, attempt: u8, random: f64) -> f64 {
+    fn calculate_delay(&self, attempt: u8, draw: f64) -> Duration {
         if attempt >= self.max_attempts {
-            return 0.0;
+            return Duration::ZERO;
         }
 
-        let base = self.base_delay * self.multiplier.powi((attempt - 1) as i32);
-        base * (1.0 + random)
+        let factor = self.multiplier.powi(i32::from(attempt.saturating_sub(1)));
+        let seconds = self.base_delay.as_secs_f64() * factor * (1.0 + draw);
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
     }
 
-    fn should_retry(&self, attempt: u8) -> bool {
+    fn retry(&self, attempt: u8) -> bool {
         attempt < self.max_attempts
     }
 }
 
-let policy = RetryPolicy::new(5, 0.1, 2.0);
-let delay = policy.calculate_delay(3, rand::random());
+let policy = RetryPolicy::new(5, Duration::from_millis(100), 2.0);
+let delay = policy.calculate_delay(3, draw); // the caller supplies the random draw
 ```
 
 ---
 
 ### What Changed?
 
-1. **Types added:** `u8`, `f64`, `-> Self`, `-> f64`, `-> bool`
-2. **`self` → `&self`:** Borrowed, not moved
-3. **`@var` → `self.var`:** Access struct fields
-4. **`def initialize` → `fn new`:** Constructor pattern
-5. **`rand` → `rand::random()`:** Explicit RNG
-6. **`**` → `.powi()`:** Power function
-7. **`.new(k: v)` → `.new(v)`:** Positional args (or use builder)
+1. **Types added:** `u8`, `f64`, `Duration`, `-> Self`, `-> bool`
+2. **`Data.define` → `struct` + `#[derive]`:** same fields, same order, positional `new`
+3. **Readers → `self.field`:** Access struct fields
+4. **`rand` → a parameter:** the core owns no RNG (so tests are deterministic and it runs on chips without one); the Ruby side already passes `draw` in
+5. **`[attempt - 1, 0].max` → `attempt.saturating_sub(1)`:** same edge, said once by the type
+6. **`(attempt - 1) as i32` → `i32::from(..)`:** lossless conversion, no silent truncation
+7. **`**` → `.powi()`:** Power function
+8. **Float seconds → `Duration`:** Integer nanoseconds on both sides
+9. **`try_from_secs_f64(..).unwrap_or(Duration::MAX)`:** Ruby's Float just becomes `Infinity`; `Duration::mul_f64` would panic, so the edge is spelled out
 
 **Everything else:** Same logic, same flow, same algorithm.
 
@@ -870,6 +883,7 @@ let delay = policy.calculate_delay(3, rand::random());
 1. **Read PHILOSOPHY.md** → Understand the "why"
 2. **Pick a pattern:**
    - FFI Hybrid → [FFI_HYBRID.md](FFI_HYBRID.md)
+   - Hardened Boundary → [HARDENED_BOUNDARY.md](HARDENED_BOUNDARY.md)
    - Mirror API → [MIRROR_API.md](MIRROR_API.md)
 3. **Port one method** from Ruby to Rust
 4. **Compare outputs** (same inputs, same results)

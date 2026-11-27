@@ -1,32 +1,35 @@
 # FFI Hybrid Pattern
 
-**Ruby gem with optional Rust acceleration via FFI, graceful fallback to pure Ruby.**
+**A Ruby gem with a pure Ruby tier that answers everywhere and a Rust tier
+that answers faster where it can load. Same API, same errors, same answers.**
+
+Reference: [`demo/`](demo/) (prime counter: Ruby, Rust and JVM tiers, one
+test suite).
+
+If the native side holds state across calls, returns value objects that come
+back later, or refuses operations, you want the
+[Hardened Boundary](HARDENED_BOUNDARY.md) instead. Two implementations of a
+stateful decision are two sources of truth.
 
 ---
 
 ## Overview
 
-The FFI Hybrid pattern creates a Ruby gem that:
-1. Has a **pure Ruby implementation** (works everywhere)
-2. Has a **Rust FFI layer** (optional speedup when available)
-3. **Automatically chooses** the best implementation at runtime
-4. Has a **`no_std` Rust core** (can compile to embedded targets)
-
 ```mermaid
 graph TB
-    subgraph Gem["Ruby Gem"]
-        API[Public API<br/>User-facing]
-        Ruby[Pure Ruby Logic<br/>Fallback implementation]
-        subgraph FFILayer[Optional FFI Layer]
-            Magnus[Magnus Bridge<br/>Type conversions]
-            subgraph Core[Rust Core]
-                Logic[no_std Logic<br/>Standalone crate]
+    subgraph Gem["Ruby gem"]
+        API[Public API]
+        Ruby["Pure Ruby tier<br/>defines the contract"]
+        subgraph FFILayer["Native tier (optional)"]
+            Magnus["magnus 0.9 + matryona readers<br/>same contract, enforced natively"]
+            subgraph Core["Rust core"]
+                Logic["no_std<br/>standalone crate"]
             end
         end
     end
 
     API --> Ruby
-    API -.->|If available| Magnus
+    API -.->|prepended if it loads| Magnus
     Magnus --> Logic
 
     style Gem fill:#e8f5e9,stroke:#4caf50
@@ -35,768 +38,362 @@ graph TB
     style Core fill:#ffccbc,stroke:#d84315
 ```
 
----
+1. A **pure Ruby tier**, complete and tested on its own.
+2. A **`no_std` Rust core** with no Ruby types, publishable to crates.io.
+3. A thin **magnus binding** that reads arguments with
+   [`matryona-machines`](https://github.com/seuros/matryona_machines) and calls
+   the core.
+4. A **loader** that prepends the native methods if the extension loads.
 
-## When to Use
-
-### ✅ Perfect For
-- Compute-heavy algorithms (parsing, crypto, math)
-- Hot paths called thousands of times
-- Code where algorithm is identical in Ruby and Rust
-- Gems that need embedded compatibility
-
-### ❌ Don't Use For
-- Network-bound tasks (latency >> CPU time)
-- Pure metaprogramming (no compute work)
-- Simple wrappers around system commands
-- Code with complex Ruby-specific semantics
+The parity rule: **the test suite cannot tell which tier answered.** That
+covers valid answers *and* the exception class and message for bad input.
 
 ---
 
-## Architecture
+## When to use
 
-### Layer 1: Pure Ruby Implementation
+**Good fit:** pure functions over Integers, Floats, Strings and byte buffers.
+Parsers, encoders, hashing, numeric kernels, sieves, scoring.
 
-**Purpose:** Fallback that works everywhere (JRuby, no Cargo, etc.)
+**Bad fit:**
+- Network-bound work (latency dwarfs CPU).
+- Metaprogramming-heavy code (nothing to compute).
+- Stateful engines and value objects: use the [Hardened Boundary](HARDENED_BOUNDARY.md).
+- Anything where the Ruby and Rust tiers would need different semantics:
+  use the [Mirror API](MIRROR_API.md).
 
-**Example (`lib/my_gem/executor.rb`):**
+---
+
+## Layer 1: Pure Ruby tier
+
+It defines the contract, including what bad input raises. Match matryona's
+messages so the native tier can be byte-for-byte identical:
+
 ```ruby
-module MyGem
-  class Executor
-    def initialize(base_delay:, multiplier:, max_delay:)
-      @base_delay = base_delay
-      @multiplier = multiplier
-      @max_delay = max_delay
-    end
+# lib/matryoshka_demo/prime_counter.rb
+module MatryoshkaDemo
+  class PrimeCounter
+    I64_MIN = -(2**63)
 
-    def calculate_delay(attempt)
-      base = @base_delay * (@multiplier ** (attempt - 1))
-      [base, @max_delay].min * (1 + rand)
+    MAX_LIMIT = 2**32
+
+    def self.integer!(value, name, max)
+      raise TypeError, "#{name} must be an Integer" unless Integer === value
+      raise RangeError, "#{name} must be in #{I64_MIN}..=#{max}" unless value.between?(I64_MIN, max)
+
+      value
+    end
+    private_class_method :integer!
+
+    def self.count_primes(limit)
+      integer!(limit, 'limit', MAX_LIMIT)
+      return 0 if limit < 2
+      # ... sieve ...
     end
   end
 end
 ```
 
-**Requirements:**
-- Must be fully functional (no stubs)
-- Should be idiomatic Ruby
-- Performance is acceptable but not optimal
+`Integer === value`, not `value.respond_to?(:to_int)`: coercion runs caller
+code and turns `2.5` into `2`. Both tiers refuse it.
 
 ---
 
-### Layer 2: Rust Core (no_std)
+## Layer 2: Rust core (`no_std`)
 
-**Purpose:** Portable, reusable implementation
-
-**Structure:**
 ```
-ext/my_gem_native/
-├── Cargo.toml (workspace)
-└── core/
-    ├── Cargo.toml
-    └── src/
-        └── lib.rs
+ext/matryoshka_demo_native/
+├── Cargo.toml          # workspace
+├── core/               # the crate with independent value
+└── ffi/                # the cdylib
 ```
 
-**Example (`ext/my_gem_native/core/src/lib.rs`):**
+```toml
+# ext/matryoshka_demo_native/Cargo.toml
+[workspace]
+members = ["core", "ffi"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+
+[workspace.dependencies]
+matryoshka-demo-core = { path = "./core" }
+```
+
 ```rust
+// core/src/lib.rs
 #![no_std]
+extern crate alloc;
 
-pub struct Policy {
-    pub base_delay_ms: u64,
-    pub multiplier: f64,
-    pub max_delay_ms: u64,
-}
+/// Largest `limit` count_primes takes: 2^32 numbers, one bit each.
+pub const MAX_LIMIT: u64 = 1 << 32;
+/// Largest `n` nth_prime takes: the last whose sieve fits MAX_LIMIT.
+pub const MAX_N: u64 = max_n();
 
-impl Policy {
-    pub fn calculate_delay(&self, attempt: u8, random: f64) -> u64 {
-        let exp = attempt.saturating_sub(1) as i32;
-        let base = (self.base_delay_ms as f64) * self.multiplier.powi(exp);
-        let capped = base.min(self.max_delay_ms as f64);
-        (capped * (1.0 + random)) as u64
-    }
-}
+pub enum Refusal { TooLarge, NoMemory }
+
+pub fn count_primes(limit: u64) -> Result<u64, Refusal> { /* bit sieve */ }
+pub fn nth_prime(n: u64) -> Result<Option<u64>, Refusal> { /* ... */ }
 ```
 
-**Key points:**
-- `#![no_std]` = compiles to embedded targets
-- No heap allocation in hot paths
-- Pure functions (no side effects)
-- Standalone crate (publishable to crates.io)
-
-**Cargo.toml:**
-```toml
-[package]
-name = "my-gem-core"
-version = "0.1.0"
-edition = "2021"
-
-[features]
-default = []
-std = []
-
-[dependencies]
-# Only no_std compatible crates
-```
+- **Bound anything the caller sizes.** `count_primes(2**62)` asks for 2^59
+  bytes. In Rust a failed allocation *aborts the process* (it isn't even a
+  panic), taking the Ruby VM with it. So: a documented ceiling checked
+  before allocating, `Vec::try_reserve_exact` instead of `resize`/`with_capacity`,
+  and `checked_mul` wherever a size is computed.
+- `#![no_std]`; take `alloc` only if you need it, behind a feature if the
+  crate should also run allocation-free.
+- No Ruby types, no clock, no I/O, no RNG: the caller supplies them.
+- No `unwrap`/`expect`/indexing panics at run time
+  (`#![cfg_attr(not(test), deny(clippy::indexing_slicing))]`).
+- Edition 2024, clippy `pedantic` + `nursery`.
 
 ---
 
-### Layer 3: FFI Bridge (Magnus)
+## Layer 3: magnus binding
 
-**Purpose:** Convert between Ruby and Rust types
-
-**Structure:**
-```
-ext/my_gem_native/
-├── ffi/
-    ├── Cargo.toml
-    └── src/
-        └── lib.rs
-```
-
-**Example (`ext/my_gem_native/ffi/src/lib.rs`):**
-```rust
-use magnus::{function, Error, Ruby};
-use my_gem_core::Policy;
-
-fn calculate_delay_native(
-    attempt: i64,
-    base_delay: f64,      // Ruby Float (seconds)
-    multiplier: f64,
-    max_delay: f64,
-    random: f64,
-) -> f64 {
-    let attempt_u8 = attempt.clamp(1, 255) as u8;
-
-    let policy = Policy {
-        base_delay_ms: (base_delay * 1000.0) as u64,  // Convert to ms
-        multiplier,
-        max_delay_ms: (max_delay * 1000.0) as u64,
-    };
-
-    let delay_ms = policy.calculate_delay(attempt_u8, random);
-    delay_ms as f64 / 1000.0  // Convert back to seconds
-}
-
-#[magnus::init]
-fn init(ruby: &Ruby) -> Result<(), Error> {
-    let module = ruby.define_module("MyGemNative")?;
-    module.define_module_function("calculate_delay", function!(calculate_delay_native, 5))?;
-    Ok(())
-}
-```
-
-**Cargo.toml:**
 ```toml
+# ffi/Cargo.toml
 [package]
-name = "my_gem_native"
+name = "matryoshka_demo_native"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-my-gem-core = { path = "../core", features = ["std"] }
-magnus = { version = "0.7", features = ["embed"] }
+matryoshka-demo-core = { workspace = true }
+magnus = ">=0.9"
+matryona-machines = { version = ">=0.7", features = ["ruby"] }
+
+[lints.rust]
+unsafe_code = "deny"
 ```
 
-**Key points:**
-- Type conversions happen here (Ruby ↔ Rust)
-- Error handling (Ruby exceptions)
-- Keep logic minimal (just bridging)
-- `extconf.rb` must always succeed (write a stub Makefile if Cargo/rb_sys missing) so gem install never explodes
+Do **not** enable magnus's `embed` feature in an extension. It links libruby
+into the `.bundle`/`.so`, which is for programs that *host* a VM (tests,
+CLIs), not for code loaded *by* one.
+
+```rust
+// ffi/src/lib.rs
+use magnus::{Error, Ruby, Value, function};
+use matryona_machines::ruby::integer_in;
+use matryoshka_demo_core::{MAX_LIMIT, MAX_N, Refusal};
+
+fn ceiling(max: u64) -> i64 {
+    i64::try_from(max).unwrap_or(i64::MAX)
+}
+
+fn raise(ruby: &Ruby, refusal: Refusal) -> Error {
+    let class = match refusal {
+        Refusal::TooLarge => ruby.exception_range_error(),
+        Refusal::NoMemory => ruby.exception_no_mem_error(),
+    };
+    Error::new(class, refusal.to_string())
+}
+
+fn count_primes(ruby: &Ruby, limit: Value) -> Result<u64, Error> {
+    let limit = integer_in(limit, "limit", i64::MIN..=ceiling(MAX_LIMIT))?;
+    let Ok(limit) = u64::try_from(limit) else { return Ok(0) }; // negatives only
+    matryoshka_demo_core::count_primes(limit).map_err(|refusal| raise(ruby, refusal))
+}
+
+fn nth_prime(ruby: &Ruby, n: Value) -> Result<Option<u64>, Error> {
+    let n = integer_in(n, "n", i64::MIN..=ceiling(MAX_N))?;
+    let Ok(n) = u64::try_from(n) else { return Ok(None) };
+    matryoshka_demo_core::nth_prime(n).map_err(|refusal| raise(ruby, refusal))
+}
+
+#[magnus::init]
+fn init(ruby: &Ruby) -> Result<(), Error> {
+    let module = ruby.define_module("MatryoshkaDemoNative")?;
+    module.define_module_function("count_primes", function!(count_primes, 1))?;
+    module.define_module_function("nth_prime", function!(nth_prime, 1))?;
+    Ok(())
+}
+```
+
+Why take `Value` and not `i64`? magnus's own `i64` conversion calls
+`to_int`, so `count_primes(2.5)` would quietly become `count_primes(2)` and
+an object with a `to_int` method would run inside your call. matryona's
+`integer_in` reads the Integer natively: `TypeError` for anything else,
+`RangeError` naming the range (`"limit must be in -9223372036854775808..=4294967296"`),
+no Ruby method runs. Then `try_from`, never `as`: `attempt as u8` turns 256
+into 0, and `usize::try_from(..).map_or(0, ..)` would turn a too-big value on
+a 32-bit target into "no primes".
+
+Readers worth knowing even in this tier:
+
+| Need | Reader | Refuses |
+|------|--------|---------|
+| Integer in a type | `integer::<T>(v, "name")` | Float, String, `to_int` objects; out of range |
+| Integer in a range | `integer_in(v, "name", 1..=64)` | outside the range, named in the message |
+| Non-zero | `positive::<NonZero<u32>>` | 0 and negatives |
+| Float or Integer as `f64` | `real`, `finite` | Rational, BigDecimal, String, `to_f` objects; `finite` also NaN/∞ |
+| Exactly `true`/`false` | `boolean` | truthiness |
+| String bytes / UTF-8 text | `bytes`, `utf8` | non-Strings, subclasses, invalid UTF-8; no transcoding |
+| Nanosecond spans | `duration`, `instant`, `nanoseconds` | Floats; values past `u64`/`Duration::MAX` |
+
+Full contract: the [matryona README](https://github.com/seuros/matryona_machines#contract).
 
 ---
 
-### Layer 4: Build System
+## Layer 4: build
 
-**Purpose:** Compile Rust extension, handle failures gracefully
+`extconf.rb` must never fail `gem install` on a platform where the native
+tier cannot exist. A failing `make` fails the install; it does not fall back.
+So skip the impossible platforms up front and only build where it can work:
 
-**File (`ext/my_gem_native/extconf.rb`):**
 ```ruby
-# frozen_string_literal: true
-
-# Skip on JRuby (no FFI support)
-if RUBY_ENGINE == 'jruby'
-  puts 'Skipping native extension on JRuby'
-  puts 'MyGem will use pure Ruby backend'
+# ext/matryoshka_demo_native/extconf.rb
+if %w[jruby truffleruby].include?(RUBY_ENGINE)
+  puts "Skipping native extension on #{RUBY_ENGINE}"
   File.write('Makefile', "all:\n\t@echo 'Skipping'\ninstall:\n\t@echo 'Skipping'\n")
   exit 0
 end
 
-# Check Cargo availability
-def cargo_available?
-  system('cargo --version > /dev/null 2>&1')
-end
-
-unless cargo_available?
-  warn 'WARNING: Cargo not found!'
-  warn 'MyGem will fall back to pure Ruby.'
+unless system('cargo --version > /dev/null 2>&1')
+  warn 'Cargo not found; using the pure Ruby tier.'
   File.write('Makefile', "all:\n\t@echo 'Skipping'\ninstall:\n\t@echo 'Skipping'\n")
   exit 0
 end
 
-# Build with rb-sys (graceful fallback if dependency missing)
-begin
-  require 'rb_sys/mkmf'
-rescue LoadError
-  warn 'rb_sys gem missing! Falling back to pure Ruby backend.'
-  File.write('Makefile', "all:\n\t@echo 'Skipping'\ninstall:\n\t@echo 'Skipping'\n")
-  exit 0
-end
+require 'mkmf'
+require 'rb_sys/mkmf'
 
-create_rust_makefile('my_gem_native/my_gem_native') do |r|
+create_rust_makefile('matryoshka_demo_native/matryoshka_demo_native') do |r|
   r.ext_dir = 'ffi'
   r.profile = ENV.fetch('RB_SYS_CARGO_PROFILE', :release).to_sym
 end
 ```
 
-**Gemspec (`my_gem.gemspec`):**
-```ruby
-Gem::Specification.new do |spec|
-  spec.name = 'my_gem'
-  spec.version = '1.0.0'
+TruffleRuby compiles C extensions natively since 24.0, but magnus still
+does not build on it (40.0: no `RBasic.flags`/`klass`, no GC write
+barriers). Details: [demo/IMPLEMENTATIONS.md](demo/IMPLEMENTATIONS.md).
 
-  spec.files = Dir.glob(%w[
-    lib/**/*.rb
-    ext/**/*.{rb,rs,toml}
-  ]).select { |f| File.exist?(f) }
-
-  # Conditional extension (skip on JRuby)
-  spec.extensions = ['ext/my_gem_native/extconf.rb'] unless RUBY_ENGINE == 'jruby'
-
-  spec.add_dependency 'rb_sys', '~> 0.9'
-end
-```
+Plain `cargo build` of the `ffi` crate fails to link on macOS (it needs
+rb_sys's `-undefined dynamic_lookup`); build it through `rake compile`.
+`cargo test -p <core>` works directly.
 
 ---
 
-### Layer 5: Fallback Mechanism
+## Layer 5: loader
 
-**Purpose:** Automatically use Rust if available, Ruby otherwise
+Prepend, don't reopen. A prepended module needs no `$VERBOSE` juggling, is
+visible in `ancestors`, and can be detected:
 
-**File (`lib/my_gem/native_speedup.rb`):**
 ```ruby
-# frozen_string_literal: true
+# lib/matryoshka_demo/native_speedup.rb
+return if ENV['DISABLE_MATRYOSHKA_NATIVE'] || ENV['DISABLE_MATRYOSHKADEMO_NATIVE']
 
-# Attempt to load native speedup
 begin
-  require 'my_gem_native/my_gem_native'
+  require 'matryoshka_demo_native/matryoshka_demo_native'
+rescue LoadError
+  return # pure Ruby tier stays
+end
 
-  # Suppress redefinition warnings
-  original_verbosity = $VERBOSE
-  $VERBOSE = nil
-
-  module MyGem
-    class Executor
-      private
-
-      # Override with native implementation
-      def calculate_delay(attempt)
-        MyGemNative.calculate_delay(
-          attempt,
-          @base_delay,
-          @multiplier,
-          @max_delay,
-          rand
-        )
-      end
+module MatryoshkaDemo
+  module NativeSpeedup
+    module ClassMethods
+      def count_primes(limit) = MatryoshkaDemoNative.count_primes(limit)
+      def nth_prime(n) = MatryoshkaDemoNative.nth_prime(n)
     end
+
+    def self.prepended(base) = base.singleton_class.prepend(ClassMethods)
   end
 
-  $VERBOSE = original_verbosity
-
-  # Optional: log success
-  # MyGem.logger&.debug('Native speedup loaded')
-
-rescue LoadError => e
-  # Native extension not available (JRuby, no Cargo, compilation failed)
-  # Silently fall back to pure Ruby
-
-  # Optional: log fallback
-  # MyGem.logger&.debug('Using pure Ruby backend')
-ensure
-  $VERBOSE = original_verbosity if defined?(original_verbosity)
+  PrimeCounter.prepend(NativeSpeedup)
 end
 ```
 
-**Load it at end of executor (`lib/my_gem/executor.rb`):**
-```ruby
-module MyGem
-  class Executor
-    # ... pure Ruby implementation ...
-  end
-end
+`MatryoshkaDemo.native?` asks `PrimeCounter.singleton_class.ancestors` for
+`NativeSpeedup::ClassMethods`, so tests and benchmarks can tell which tier
+answered.
 
-# Load optional speedup
-begin
-  require_relative 'native_speedup'
-rescue LoadError
-  # Native not available, pure Ruby stays
-end
-```
+`DISABLE_MATRYOSHKA_NATIVE` switches off every matryoshka gem's native tier;
+`DISABLE_<GEM>_NATIVE` only one.
 
-**Key points:**
-- `begin/rescue LoadError` = graceful fallback
-- Monkey-patching = zero overhead if native not loaded
-- Silent failure = user sees no difference
+Any other tier (the demo's JVM tier for JRuby) calls the same
+`integer!` contract before delegating, or it drifts.
 
 ---
 
-## Step-by-Step Implementation
+## Testing both tiers
 
-### Step 1: Pure Ruby First
-
-**DO NOT START WITH RUST.** Get the Ruby version working and tested.
+One suite, run once per tier. Assert the exceptions, not just the answers:
 
 ```ruby
-# lib/my_gem.rb
-module MyGem
-  def self.process(input)
-    # Your algorithm here
+def test_non_integer_is_type_error
+  [2.5, '10', nil, 10r].each do |value|
+    error = assert_raises(TypeError) { MatryoshkaDemo.count_primes(value) }
+    assert_equal 'limit must be an Integer', error.message
   end
 end
 
-# test/my_gem_test.rb
-class MyGemTest < Minitest::Test
-  def test_process
-    assert_equal expected, MyGem.process(input)
-  end
+def test_native_tier_loaded_when_required
+  skip unless ENV['REQUIRE_NATIVE']
+  assert MatryoshkaDemo.native?
 end
 ```
 
-**Run tests:** `bundle exec rake test`
-
-**Profile:** `ruby -rprofile test/benchmark.rb`
-
-**Identify hot paths:** Methods called >1000 times
-
----
-
-### Step 2: Create Rust Core (no_std)
-
-```bash
-mkdir -p ext/my_gem_native/core/src
-cd ext/my_gem_native
-cargo init --lib core
-```
-
-**Edit `core/Cargo.toml`:**
-```toml
-[package]
-name = "my-gem-core"
-version = "0.1.0"
-edition = "2021"
-
-[features]
-default = []
-std = []
-```
-
-**Edit `core/src/lib.rs`:**
-```rust
-#![no_std]
-
-// Port your Ruby algorithm here
-pub fn process(input: u32) -> u32 {
-    // Same logic as Ruby
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_process() {
-        assert_eq!(process(42), expected_output);
-    }
-}
-```
-
-**Test Rust:** `cargo test --manifest-path ext/my_gem_native/core/Cargo.toml`
-
----
-
-### Step 3: Create FFI Layer
-
-```bash
-cd ext/my_gem_native
-cargo init --lib ffi
-```
-
-**Edit `ffi/Cargo.toml`:**
-```toml
-[package]
-name = "my_gem_native"
-version = "0.1.0"
-edition = "2021"
-
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-my-gem-core = { path = "../core", features = ["std"] }
-magnus = "0.7"
-```
-
-**Edit `ffi/src/lib.rs`:**
-```rust
-use magnus::{define_module, function, Error};
-
-fn process_native(input: i64) -> i64 {
-    my_gem_core::process(input as u32) as i64
-}
-
-#[magnus::init]
-fn init() -> Result<(), Error> {
-    let module = define_module("MyGemNative")?;
-    module.define_module_function("process", function!(process_native, 1))?;
-    Ok(())
-}
-```
-
----
-
-### Step 4: Add Build Configuration
-
-**Create `ext/my_gem_native/Cargo.toml` (workspace):**
-```toml
-[workspace]
-members = ["core", "ffi"]
-resolver = "2"
-
-[workspace.dependencies]
-my-gem-core = { path = "./core" }
-```
-
-**Create `ext/my_gem_native/extconf.rb`:**
-```ruby
-# (See "Layer 4: Build System" above)
-```
-
-**Update gemspec:**
-```ruby
-spec.extensions = ['ext/my_gem_native/extconf.rb'] unless RUBY_ENGINE == 'jruby'
-spec.add_dependency 'rb_sys', '~> 0.9'
-```
-
----
-
-### Step 5: Add Fallback Loader
-
-**Create `lib/my_gem/native_speedup.rb`:**
-```ruby
-# (See "Layer 5: Fallback Mechanism" above)
-```
-
-**Require at end of main file:**
-```ruby
-# lib/my_gem.rb
-require_relative 'my_gem/version'
-require_relative 'my_gem/executor'
-# ... other requires ...
-
-# Load optional speedup
-begin
-  require_relative 'my_gem/native_speedup'
-rescue LoadError
-  # Pure Ruby fallback
-end
-```
-
----
-
-### Step 6: Test Both Paths
-
-**Test pure Ruby:**
-```bash
-# Disable native extension temporarily
-mv ext/my_gem_native ext/my_gem_native.bak
-bundle exec rake test
-mv ext/my_gem_native.bak ext/my_gem_native
-```
-
-**Test with native:**
 ```bash
 bundle exec rake compile
-bundle exec rake test
+REQUIRE_NATIVE=1 bundle exec rake test             # CI: fail if the Rust tier silently didn't load
+DISABLE_MATRYOSHKA_NATIVE=1 bundle exec rake test  # pure Ruby tier
+mise exec ruby@jruby-10.1.3.0 java@latest -- bundle exec rake test
 ```
 
-**Test on JRuby:**
-```bash
-rbenv shell jruby-9.4.0.0
-bundle install
-bundle exec rake test
-```
+`REQUIRE_NATIVE` matters: without it, a broken build is a green CI run on
+the slow tier.
 
----
-
-### Step 7: Benchmark
-
-**Create `test/benchmark.rb`:**
-```ruby
-require 'benchmark/ips'
-require 'my_gem'
-
-Benchmark.ips do |x|
-  x.report('ruby') do
-    # Force pure Ruby by calling private method
-    MyGem::Executor.new(args).send(:calculate_delay, 5)
-  end
-
-  x.report('native') do
-    # Uses native if available
-    MyGem::Executor.new(args).calculate_delay(5)
-  end
-
-  x.compare!
-end
-```
-
-**Run:**
-```bash
-bundle exec ruby test/benchmark.rb
-```
-
-**Expected output:**
-```
-Comparison:
-              native:  1000000.0 i/s
-                ruby:    15384.6 i/s - 65.00x slower
-```
-
----
-
-## Common Patterns
-
-### Pattern 1: Simple Function
-
-**Ruby:**
-```ruby
-def parse(input)
-  # parsing logic
-end
-```
-
-**Rust core:**
-```rust
-pub fn parse(input: &str) -> Vec<Token> {
-    // same logic
-}
-```
-
-**FFI:**
-```rust
-fn parse_native(input: String) -> Vec<String> {
-    my_gem_core::parse(&input)
-        .into_iter()
-        .map(|t| t.to_string())
-        .collect()
-}
-```
-
----
-
-### Pattern 2: Method on Class
-
-**Ruby:**
-```ruby
-class Parser
-  def initialize(config)
-    @config = config
-  end
-
-  def parse(input)
-    # use @config
-  end
-end
-```
-
-**Rust core:**
-```rust
-pub struct Parser {
-    pub config: Config,
-}
-
-impl Parser {
-    pub fn parse(&self, input: &str) -> Vec<Token> {
-        // use self.config
-    }
-}
-```
-
-**FFI:**
-```rust
-#[magnus::wrap(class = "MyGem::Parser")]
-struct ParserWrapper {
-    inner: Parser,
-}
-
-impl ParserWrapper {
-    fn parse(&self, input: String) -> Vec<String> {
-        self.inner.parse(&input)
-            .into_iter()
-            .map(|t| t.to_string())
-            .collect()
-    }
-}
-```
-
----
-
-### Pattern 3: Error Handling
-
-**Ruby:**
-```ruby
-def process(input)
-  raise ArgumentError, "Invalid input" if input.nil?
-  # ...
-rescue SomeError => e
-  raise ProcessError, e.message
-end
-```
-
-**Rust core:**
-```rust
-pub fn process(input: Option<u32>) -> Result<u32, ProcessError> {
-    let input = input.ok_or(ProcessError::InvalidInput)?;
-    // ...
-}
-```
-
-**FFI:**
-```rust
-fn process_native(input: Option<i64>) -> Result<i64, Error> {
-    let result = my_gem_core::process(input.map(|i| i as u32))
-        .map_err(|e| Error::new(exception::runtime_error(), e.to_string()))?;
-    Ok(result as i64)
-}
-```
-
----
-
-## Troubleshooting
-
-### Native Extension Won't Compile
-
-**Check:**
-1. Cargo installed? `cargo --version`
-2. Rust version? `rustc --version` (need 1.70+)
-3. rb-sys gem? `gem list rb_sys`
-
-**Debug:**
-```bash
-cd ext/my_gem_native
-cargo build --manifest-path ffi/Cargo.toml
-```
-
----
-
-### LoadError on require
-
-**Possible causes:**
-1. Extension not compiled (`bundle exec rake compile`)
-2. Wrong Ruby version (need 3.0+)
-3. Missing dependencies
-
-**Debug:**
-```ruby
-begin
-  require 'my_gem_native/my_gem_native'
-rescue LoadError => e
-  puts "Load error: #{e.message}"
-  puts "Paths searched: #{$LOAD_PATH}"
-end
-```
-
----
-
-### Type Conversion Errors
-
-**Common issue:** Ruby Float vs Rust f64 precision
-
-**Solution:** Explicitly convert in FFI layer
-```rust
-fn calculate_native(value: f64) -> f64 {
-    let precise = value as f64;  // Ensure f64
-    let result = core::calculate(precise);
-    result as f64  // Ensure Ruby gets f64
-}
-```
+And compare the tiers directly. The native tier is prepended, so
+`super_method` still reaches the Ruby it replaced; run both on the same
+random inputs and edges and assert identical answers *and* errors
+(`DifferentialTest` in the demo, explained in
+[MIGRATION.md](MIGRATION.md#stage-2-both-tiers-live-ffi-hybrid)).
 
 ---
 
 ## Publishing
 
-### 1. Test All Platforms
-
 ```bash
-# CRuby with native
-bundle exec rake test
-
-# JRuby (pure Ruby)
-rbenv shell jruby
-bundle exec rake test
-
-# TruffleRuby
-rbenv shell truffleruby
-bundle exec rake test
+cargo publish -p matryoshka-demo-core   # the core is a crate in its own right
+gem build matryoshka_demo.gemspec
+gem push matryoshka_demo-0.1.0.gem
 ```
 
----
-
-### 2. Publish Rust Crate
-
-```bash
-cd ext/my_gem_native/core
-cargo publish
-```
-
-Now your Rust crate is on [crates.io](https://crates.io) and usable by pure Rust projects!
-
----
-
-### 3. Publish Ruby Gem
-
-```bash
-gem build my_gem.gemspec
-gem push my_gem-1.0.0.gem
-```
-
-Users installing the gem will:
-- Automatically compile native extension (if Cargo available)
-- Fall back to pure Ruby (if compilation fails)
-
----
-
-## Real-World Example: ChronoMachines
-
-See the reference implementation: [github.com/seuros/chrono_machines](https://github.com/seuros/chrono_machines)
-
-**Stats:**
-- 65x speedup on retry delay calculations
-- `no_std` core (compiles to ESP32)
-- Works on JRuby (pure Ruby fallback)
-- Rust crate published to crates.io
-
-**Usage:**
 ```ruby
-# Works everywhere
-ChronoMachines.retry(max_attempts: 5, base_delay: 0.1) do
-  risky_operation
-end
-
-# Fast when native available, correct always
+spec.required_ruby_version = '>= 3.4'
+spec.extensions = ['ext/matryoshka_demo_native/extconf.rb'] unless %w[jruby truffleruby].include?(RUBY_ENGINE)
+spec.add_development_dependency 'rb_sys', '~> 0.9'
 ```
+
+Consider precompiled platform gems (`rb-sys-dock`) so most users never need
+Cargo.
 
 ---
 
-## Next Steps
+## Troubleshooting
 
-1. Read [SYNTAX.md](SYNTAX.md) for Ruby→Rust translation guide
-2. Study `examples/chrono_machines/` for reference
-3. Use `templates/ffi_hybrid/` to bootstrap your gem
-4. Join discussions about your implementation
+| Symptom | Cause |
+|---------|-------|
+| `ld: symbol(s) not found ... _rb_*` from `cargo build` | Expected outside rb_sys; use `rake compile`. |
+| `LoadError` after `rake compile` | Bundle not copied to `lib/<gem>_native/`; check the compile task. |
+| Tests green, but slow | Native tier didn't load; run with `REQUIRE_NATIVE=1`. |
+| Tiers disagree on `2.5` or `2**64` | One tier coerces. Use `integer!` in Ruby, `integer::<T>` in Rust. |
+| `IllegalArgumentException` on JRuby | Java tier throws where Ruby returns `nil`; guard in the Ruby wrapper. |
+| Process dies with a crash report on a huge argument | An allocation sized from the argument failed and Rust aborted. Bound it before allocating; `try_reserve_exact`. |
+| `NegativeArraySizeException` past 2^31 on JRuby | `(int)` cast or `java.util.BitSet`; index with `long` and a `long[]` bitset. |
 
-**Remember:** Start with Ruby. Measure. Port hot paths. Keep fallback. Ship it.
+---
+
+## Next steps
+
+1. [MIGRATION.md](MIGRATION.md): this pattern is stage 2; what comes before and after.
+2. [demo/](demo/): the whole pattern, ~150 lines of Ruby and Rust.
+3. [SYNTAX.md](SYNTAX.md): Ruby → Rust reading guide.
+4. [HARDENED_BOUNDARY.md](HARDENED_BOUNDARY.md): when the native tier grows state.

@@ -1,27 +1,40 @@
 # Matryoshka: Ruby ↔ Rust Design Patterns
 
-**Build Ruby gems that learn Rust for free.**
+**Ruby gems whose Rust core is a real crate, not extension code, and a path
+to get there from plain Ruby without a day where the gem behaves differently.**
 
-Two design patterns for Ruby/Rust collaboration:
-1. **FFI Hybrid** - Ruby wraps Rust for optional 10-100x speedup
-2. **Mirror API** - Parallel Ruby/Rust implementations with conceptual parity
+Start in Ruby, end with a crate: **[MIGRATION.md](MIGRATION.md)**. The shapes
+below are stops along that road; each one ships.
+
+1. **[FFI Hybrid](FFI_HYBRID.md)**: pure Ruby tier everywhere, Rust tier
+   where it loads, identical behaviour. For pure functions.
+2. **[Hardened Boundary](HARDENED_BOUNDARY.md)**: the Rust core *is* the
+   implementation; the binding enforces the contract with
+   [`matryona-machines`](https://github.com/seuros/matryona_machines). For
+   stateful engines, value objects and refusals.
+3. **[Mirror API](MIRROR_API.md)**: two independent implementations, same
+   concepts, no FFI. Each port improves the other: Rust hardens the
+   algorithm, Ruby keeps the syntax beautiful and the logic irb-able. For
+   code that is already fast in Ruby, or whose ownership semantics differ.
 
 ---
 
 ## Why "Matryoshka"?
 
-**Matryoshka dolls** (Russian nesting dolls) share the same design across different scales. This repo's patterns embody that concept in two ways:
-
-### Pattern 1: Nested Dolls (FFI Hybrid)
+The doll's name is Matryona; *matryoshka* is "little Matryona". Sergey
+Malyutin painted the first set in 1890: a mother holding her children
+holding theirs. A gem built this way is the same: a `no_std` core inside a
+binding inside a Ruby gem. Each doll has one job, and the outer ones never
+decide what the inner one decides.
 
 ```mermaid
 graph TB
-    subgraph Ruby["Ruby Gem (Outer doll)"]
+    subgraph Ruby["Ruby gem (outer doll)"]
         API[Public API]
-        subgraph FFI["FFI Layer (Middle doll)"]
-            Magnus[Magnus Bridge]
-            subgraph Core["Rust Core (Inner doll)"]
-                Logic[no_std Logic]
+        subgraph FFI["Binding (middle doll)"]
+            Magnus["magnus + matryona<br/>reads, checks, converts"]
+            subgraph Core["Rust core (inner doll)"]
+                Logic["no_std<br/>decides"]
             end
         end
     end
@@ -32,360 +45,215 @@ graph TB
     style Core fill:#f39c12,stroke:#e67e22,color:#fff
 ```
 
-**Same logic, nested layers.** The Ruby API wraps FFI which wraps Rust. Each layer looks the same to the user.
-
-### Pattern 2: Twin Dolls (Mirror API)
-
-```mermaid
-graph LR
-    subgraph Ruby["Ruby Gem"]
-        RubyAPI[Same API]
-        RubyImpl[Mutation-based<br/>Runtime-checked<br/>Framework-aware]
-    end
-
-    subgraph Rust["Rust Crate"]
-        RustAPI[Same API]
-        RustImpl[Typestate-based<br/>Compile-checked<br/>no_std ready]
-    end
-
-    Ruby -.->|Same Concept| Rust
-
-    style Ruby fill:#c0392b,stroke:#a93226,color:#fff
-    style Rust fill:#d35400,stroke:#ba4a00,color:#fff
-```
-
-**Same design, parallel implementations.** Two independent projects that share the same conceptual API, each optimized for its language.
-
-**Both are matryoshka** because they maintain **conceptual identity** across different forms—whether nested (FFI) or parallel (Mirror).
+The Mirror API is the twin-doll variant: same design, painted twice,
+neither inside the other.
 
 ---
 
-## Quick Start
-
-### FFI Hybrid Pattern (ChronoMachines)
-
-**What it does:** Ruby gem with optional Rust acceleration. Falls back to pure Ruby gracefully.
-
-**Ruby usage:**
-```ruby
-# Works everywhere (no Cargo, compilation fails gracefully)
-ChronoMachines.retry(max_attempts: 5, base_delay: 0.1) do
-  risky_operation
-end
-```
-
-**Under the hood:**
-- Pure Ruby implementation (fallback)
-- Rust FFI speedup (65x faster when available)
-- `no_std` core (compiles to ESP32)
-
-**When to use:** Compute-heavy code (parsing, crypto, math) where the algorithm is identical in both languages.
-
-👉 **[Read FFI Hybrid Guide](FFI_HYBRID.md)**
-
----
-
-### Mirror API Pattern (state_machines)
-
-**What it does:** Two independent implementations (Ruby + Rust) with 90%+ feature parity, NO FFI.
-
-**Ruby version:**
-```ruby
-state_machine :state, initial: :parked do
-  event :ignite { transition parked: :idling }
-end
-
-vehicle.ignite      # Mutates in place
-vehicle.state       # => "idling"
-```
-
-**Rust version:**
-```rust
-state_machine! {
-    initial: Parked,
-    events {
-        ignite { transition: { from: Parked, to: Idling } }
-    }
-}
-
-let v1 = Vehicle::new(());            // Type: Vehicle<Parked>
-let v2 = v1.ignite().unwrap();        // Type: Vehicle<Idling>
-// v1 consumed, v2 has different type
-```
-
-**When to use:** When ownership semantics differ (mutation vs. consumption), or when FFI would destroy type safety guarantees.
-
-👉 **[Read Mirror API Guide](MIRROR_API.md)**
-
----
-
-## Philosophy
-
-### 1. Performance is Optional
-If your Ruby code was "good enough" at 1x speed, it's **amazing** at 65x.
-
-### 2. Embedded is Free
-Write logic in Ruby → Compile Rust core to ESP32. No C required.
-
-### 3. Learning is Implicit
-Ruby devs read Rust ports → Understand 40% of Rust syntax by osmosis.
-
-### 4. Readability Over Cleverness
-- ✅ Explicit variable bindings
-- ✅ Ruby-like method names
-- ❌ No `.fetch().then().map()` chains
-- ❌ No "clever" APIs that sacrifice clarity
-
-👉 **[Read Philosophy](PHILOSOPHY.md)**
-
----
-
-## Safety: Can It Segfault CRuby?
-
-**Short answer:** The architecture makes segfaults extremely difficult.
-
-**Why this is safer than C extensions:**
-
-Traditional C extensions directly manipulate Ruby VM internals:
-```c
-// ❌ "Sus" C extension pattern
-VALUE some_method(VALUE self) {
-    rb_funcall(obj, rb_intern("method"), 0);  // Calling Ruby VM
-    VALUE result = rb_str_new(...);            // Manual allocation
-    RARRAY_PTR(ary)[i] = ...;                  // Direct pointer access
-}
-```
-
-**Matryoshka FFI Hybrid pattern:**
-```rust
-// ✅ Rust core (no Ruby knowledge)
-pub fn calculate_delay(&self, attempt: u8) -> u64 {
-    // Pure math, no allocations, no Ruby types
-}
-
-// ✅ FFI layer (Magnus handles safety)
-fn calculate_delay_native(attempt: i64) -> f64 {
-    let result = core::calculate_delay(attempt as u8);
-    result as f64  // Magnus converts safely
-}
-```
-
-**Architecture guarantees:**
-
-1. **No direct Ruby VM calls** - Magnus abstracts all `rb_*` functions
-2. **No manual GC interaction** - Rust never touches Ruby's garbage collector
-3. **Only primitives cross FFI boundary** - `i64`, `f64`, `String` (copied, not borrowed)
-4. **Rust core is isolated** - `no_std` crate with no Ruby types
-5. **Type conversions are explicit** - Magnus enforces compile-time safety
-
-**Failure modes (and mitigations):**
-
-| Scenario | C Extension | Matryoshka |
-|----------|-------------|------------|
-| Panic/crash | Segfault | Magnus catches, converts to Ruby exception |
-| Bad type | Runtime crash | Compile-time error (Magnus type checking) |
-| Memory leak | Easy (forget to free) | Impossible (Rust ownership) |
-| GC bug | Holding pointers across GC | No Ruby heap access |
-| Race condition | Undefined behavior | Document thread-safety (same as Ruby) |
-
-**Compare to pg/mysql2/trilogy:**
-Those gems call C libraries (`libpq`, `libmysqlclient`) and carefully manage Ruby GC, exceptions, and memory. Much larger "sus" surface area.
-
-**Matryoshka's promise:** If the Rust core is `no_std` and only passes primitives across FFI, segfaults are **architecturally prevented**, not just "avoided by good coding."
-
-**Real example (ChronoMachines):**
-- Input: `i64`, `f64` (primitives from Ruby)
-- Computation: Pure Rust math (no allocations, no Ruby VM)
-- Output: `f64` (primitive to Ruby)
-- **No way to segfault** - no pointers, no Ruby VM access, no GC interaction
-
----
-
-## Pattern Decision Tree
+## Which one?
 
 ```mermaid
 flowchart TD
-    Start[Need Ruby + Rust<br/>collaboration?]
-    Q1{Same algorithm,<br/>just need speed?}
-    Q2{Different semantics/<br/>ownership models?}
+    Start[Ruby + Rust]
+    QF{Too slow<br/>in Ruby?}
+    QS{Want the Rust crate<br/>for its own sake?}
+    Stay[Stay Ruby<br/>keep irb]
+    Q0{Same semantics<br/>in both languages?}
+    Q1{Native side holds state,<br/>returns value objects,<br/>or refuses operations?}
+    Q2{Must run on JRuby / TruffleRuby<br/>or without a Rust toolchain?}
 
-    FFI[Use FFI Hybrid]
-    FFIBenefits[✅ Optional performance boost<br/>✅ Graceful fallback to pure Ruby<br/>✅ Share Rust core with embedded]
+    Mirror[Mirror API]
+    Hard[Hardened Boundary]
+    Hybrid[FFI Hybrid]
 
-    Mirror[Use Mirror API]
-    MirrorBenefits[✅ Language-appropriate idioms<br/>✅ Preserve type safety<br/>✅ Independent evolution]
-
-    Start --> Q1
-    Q1 -->|Yes| FFI
-    FFI --> FFIBenefits
+    Start --> QF
+    QF -->|No| QS
+    QS -->|No| Stay
+    QS -->|Yes| Mirror
+    QF -->|Yes| Q0
+    Q0 -->|No| Mirror
+    Q0 -->|Yes| Q1
+    Q1 -->|Yes| Hard
     Q1 -->|No| Q2
-    Q2 -->|Yes| Mirror
-    Mirror --> MirrorBenefits
+    Q2 -->|Yes| Hybrid
+    Q2 -->|No| Hard
 
-    style FFI fill:#f39c12,stroke:#e67e22,color:#fff
+    style Hybrid fill:#f39c12,stroke:#e67e22,color:#fff
+    style Hard fill:#c0392b,stroke:#a93226,color:#fff
     style Mirror fill:#d35400,stroke:#ba4a00,color:#fff
-    style FFIBenefits fill:#fff3cd,stroke:#856404
-    style MirrorBenefits fill:#f8d7da,stroke:#721c24
+    style Stay fill:#7f8c8d,stroke:#626567,color:#fff
 ```
 
----
-
-## Examples
-
-### FFI Hybrid
-- **[chrono_machines](https://github.com/seuros/chrono_machines)** - Retry logic with exponential backoff (reference implementation)
-- `examples/simple_parser/` - Minimal string parsing example
-- `examples/embedded_blinker/` - ESP32 using shared Rust core
-
-### Mirror API
-- **[state_machines](https://github.com/state-machines/state_machines)** (Ruby) + **[state-machines-rs](https://github.com/state-machines/state-machines-rs)** (Rust)
-- Identical state machine DSL
-- Ruby: ActiveRecord integration, runtime flexibility
-- Rust: Compile-time type safety, embedded targets
+| | FFI Hybrid | Hardened Boundary | Mirror API |
+|---|---|---|---|
+| Native required | No | Yes | No FFI at all |
+| Rubies | CRuby (Rust), JRuby (JVM tier), TruffleRuby (pure Ruby) | CRuby >= 4.0 | Any |
+| Sources of truth | One contract, two implementations | One (the core) | Two, by design |
+| Binding glue | matryona readers | matryona, all of it | n/a |
+| Reference | [`demo/`](demo/) | [chrono_machines](https://github.com/seuros/chrono_machines), [lease_machines](https://github.com/seuros/lease_machines) | [state_machines](https://github.com/state-machines/state_machines) + [state-machines-rs](https://github.com/state-machines/state-machines-rs) |
 
 ---
 
-## Learn Rust by Accident
+## Quick look
 
-**Ruby:**
+### FFI Hybrid ([demo](demo/))
+
 ```ruby
-def calculate_delay(attempts)
-  base = @base_delay * (@multiplier ** (attempts - 1))
-  [base, @max_delay].min * (1 + rand)
-end
+MatryoshkaDemo.count_primes(1_000_000) # => 78498, ~20x faster on the Rust tier
+MatryoshkaDemo.count_primes(2.5)       # TypeError: limit must be an Integer (every tier)
 ```
 
-**Rust (intentionally similar):**
 ```rust
-fn calculate_delay(&self, attempts: u8) -> f64 {
-    let base = self.base_delay * self.multiplier.powi((attempts - 1) as i32);
-    base.min(self.max_delay) * (1.0 + rng.gen())
+fn count_primes(ruby: &Ruby, limit: Value) -> Result<u64, Error> {
+    let limit = integer_in(limit, "limit", i64::MIN..=ceiling(MAX_LIMIT))?; // exactly an Integer, bounded
+    let Ok(limit) = u64::try_from(limit) else { return Ok(0) };
+    matryoshka_demo_core::count_primes(limit).map_err(|refusal| raise(ruby, refusal))
 }
 ```
 
-**What you learn:**
-- `let` = variable binding
-- `fn name(&self, param: Type) -> ReturnType` = method signature
-- `.powi()` = integer exponent (like `**`)
-- `.min()` = same as Ruby
-- Last expression returns (no `return` needed)
+### Hardened Boundary ([chrono_machines](https://github.com/seuros/chrono_machines))
 
-After reading 3-4 ported methods, you understand **40% of Rust syntax**.
+```ruby
+MS = 1_000_000 # every span is Integer nanoseconds
+BACKOFF = ChronoMachines::Exponential.new(100 * MS, 2.0, 10_000 * MS, 1.0)
 
-👉 **[Ruby→Rust Translation Guide](SYNTAX.md)**
-
----
-
-## When to Use These Patterns
-
-### ✅ Perfect For
-
-**FFI Hybrid:**
-- Parsers (JSON, XML, CSV, Markdown)
-- String manipulation (regex, sanitization)
-- Cryptography (hashing, encoding, JWT)
-- Math-heavy algorithms (statistics, simulations)
-- Date/time conversions
-
-**Mirror API:**
-- State machines (when type safety matters)
-- Protocol implementations (different ownership models)
-- Educational projects (teaching Rust via Ruby)
-- Embedded + server dual-target libraries
-
-### ❌ Don't Use For
-
-- Pure metaprogramming gems (ActiveSupport)
-- Network clients (latency dominates, not CPU)
-- Simple wrappers around system commands
-- Gems with < 3 compute-intensive methods
-
----
-
-## Getting Started
-
-1. **Understand the philosophy** → [PHILOSOPHY.md](PHILOSOPHY.md)
-2. **Choose your pattern:**
-   - FFI Hybrid → [FFI_HYBRID.md](FFI_HYBRID.md)
-   - Mirror API → [MIRROR_API.md](MIRROR_API.md)
-3. **Learn Rust syntax** → [SYNTAX.md](SYNTAX.md)
-4. **Study examples** → `examples/` directory
-5. **Use templates** → `templates/` directory
-
----
-
-## Project Structure
-
+ChronoMachines.retry(BACKOFF, 5, retryable: [Timeout::Error]) do
+  perform_risky_operation
+end
 ```
-matryoshka/
-├── README.md                    # You are here
-├── PHILOSOPHY.md                # Why this exists
-├── FFI_HYBRID.md                # ChronoMachines pattern
-├── MIRROR_API.md                # state_machines pattern
-├── SYNTAX.md                    # Ruby→Rust cheatsheet
-├── examples/
-│   ├── chrono_machines/         # FFI Hybrid reference
-│   ├── state_machines/          # Mirror API reference
-│   ├── simple_parser/           # Minimal FFI example
-│   └── embedded_blinker/        # ESP32 demo
-└── templates/
-    ├── ffi_hybrid/              # FFI pattern scaffolding
-    └── mirror_api/              # Mirror pattern scaffolding
+
+The core reads no clock and owns no RNG; the binding pins its classes,
+reads every argument natively and answers refusals as Symbols.
+
+### Mirror API ([state_machines](https://github.com/state-machines/state_machines))
+
+```ruby
+state_machine :state, initial: :parked do
+  event(:ignite) { transition parked: :idling }
+end
+vehicle.ignite # mutates in place
+```
+
+```rust
+let v1 = Vehicle::new(());     // Vehicle<Parked>
+let v2 = v1.ignite().unwrap(); // Vehicle<Idling>; v1 is gone
 ```
 
 ---
 
-## Real-World Benefits
+## Safety: can it segfault CRuby?
 
-### ChronoMachines (FFI Hybrid)
-- **65x faster** retry delay calculations
-- **Graceful fallback** when native extension unavailable (Magnus uses C extensions, not supported by JRuby)
-- Rust core compiles to **ESP32** (same retry logic in firmware)
-- Zero changes to public API
+Rust with no `unsafe` removes the C-extension classics (use-after-free,
+buffer overruns, forgotten frees). It does **not** make the Ruby boundary
+safe on its own. These are the real failure modes, all reachable from safe
+Rust with plain magnus:
 
-### state_machines (Mirror API)
-- **Ruby version:** 7,050 LOC, Rails integration, runtime flexibility
-- **Rust version:** 39,711 LOC, compile-time type safety, `no_std` support
-- **90%+ feature parity** despite different ownership models
-- Ruby devs learning Rust via familiar patterns
+| Failure | How it happens | Guard |
+|---------|----------------|-------|
+| **Segfault after `GC.compact`** | A class held in a `static` without pinning is moved; the next `funcall("new")` dereferences the old address. | `Class::resolve`/`Class::pin` (`gc_register_mark_object`); test a build after `GC.compact` |
+| **Uncatchable `fatal`** | A `RefCell` borrow held while Ruby runs (`new`, a block, a redefined method) is re-entered and panics; or magnus's lazy `const_get(..).unwrap()` for a wrapped class meets a raising hook. | No borrow across Ruby calls (`keep`); `Class::pin_wrapped::<T>` at init |
+| **Silent wrong answer** | magnus's `i64`/`f64` conversions call `to_int`/`to_f`; `x as u8` truncates 256 to 0. | `integer::<T>`, `real`, `try_from` |
+| **Caller code mid-call** | Reading a value through its reader methods, or `respond_to?`, runs whatever the caller redefined, after the core may have changed. | Exact-class reads from the struct (`exact_fields`); sibling readers only during argument conversion |
+| **Process abort on a big argument** | An allocation sized from a caller's number fails, and Rust aborts (not a panic). The demo did this with `count_primes(2**62)` until it got a ceiling. | Bound before allocating; `try_reserve_exact`; `checked_mul` on sizes |
+| **Forged values** | A subclass, a redefined `==`/`class`, `Marshal.load`, or binding `Data#initialize` builds a value the core never validated. | `instance_of` exact-class check, re-validation through the core constructor |
+| **Half-applied refusal** | The core mutates, then refuses. | `Result<T, Refusal>` that changes nothing, proven with `testing::refused` against a clone |
 
----
+The FFI Hybrid demo touches only the abort row (now fixed): it takes
+Integers and returns Integers. A gem with wrapped state touches all of them, which is why the
+Hardened Boundary exists and why matryona is shared rather than re-carved per
+gem (three hand-written exact-class checks once disagreed about a value
+whose singleton class had been opened).
 
-## Contributing
-
-We welcome:
-- ✅ Example gems using these patterns
-- ✅ Documentation improvements
-- ✅ Embedded platform guides (ESP32, STM32, RP2040)
-- ✅ Translation guides for other languages
-
-We reject:
-- ❌ "Clever" Rust code that's hard to read
-- ❌ Breaking `no_std` compatibility in FFI Hybrid cores
-- ❌ Performance-only optimizations that sacrifice clarity
-
----
-
-## License
-
-MIT (copy freely, attribution appreciated)
+Panics: magnus stops a Rust panic from unwinding into C, but surfaces it as
+`fatal`, which `rescue` cannot catch. So a core must not panic at run time at
+all (no `unwrap`, `expect`, indexing panics, `unreachable!`), and a binding
+must not either.
 
 ---
 
-## Questions?
+## Learn Rust by reading
 
-- **"Why not just use C extensions?"** → **C doesn't have the crate ecosystem.** In traditional C extensions (pg, trilogy, mysql2), the C code is tightly coupled to Ruby—it's just extension code, not a reusable library. With Matryoshka, the **Rust crate is a fully functional, standalone library** that can be published to [crates.io](https://crates.io) and used in pure Rust projects (embedded, CLI tools, other libraries). The Ruby gem is just ONE consumer of it. The crate has independent value beyond Ruby.
+```ruby
+def delay(attempt)
+  base = @base * (@multiplier**(attempt - 1))
+  [base, @max].min
+end
+```
 
-- **"Why not FFI for everything?"** → Some patterns (like typestate) lose their value across FFI. When ownership semantics differ fundamentally (Ruby's mutation vs Rust's consumption), parallel implementations (Mirror API) preserve language-specific guarantees that FFI would destroy.
+```rust
+fn delay(&self, attempt: u8) -> Duration {
+    let factor = self.multiplier.powi(i32::from(attempt.saturating_sub(1)));
+    Duration::try_from_secs_f64(self.base.as_secs_f64() * factor)
+        .map_or(self.max, |delay| delay.min(self.max))
+}
+```
 
-- **"Why the Russian doll metaphor?"** → See [top of this README](#why-matryoshka). **TL;DR:** Matryoshka dolls share the same design across different scales—same concept for nested layers (FFI Hybrid) and parallel implementations (Mirror API).
+`let` binds, `&self` is `self`, the last expression returns, `.min` is
+`.min`. `saturating_sub` and `i32::from` are what Ruby never needed: a `u8`
+cannot go below zero, and a conversion either fits or doesn't compile.
+`try_from_secs_f64` instead of `mul_f64`, because `mul_f64` panics once
+`2.0**200` seconds overflows a `Duration`; here that edge is the cap. Rust
+makes you say what happens at the edge.
 
-- **"Can I use this in production?"** → Yes. ChronoMachines is production-tested with graceful fallbacks.
-
-- **"Do I need to know Rust first?"** → No. Read Ruby code, then read Rust port side-by-side. Learn by comparison (~40% syntax coverage after 3-4 methods).
-
-- **"What about Zig?"** → Zig can provide speedup, but lacks the packaging story. Matryoshka lets gems consume published crates from [crates.io](https://crates.io). Zig is repo-dependent (no central registry). For Zig FFI anyway: [zig.rb](https://github.com/furunkel/zig.rb).
+[SYNTAX.md](SYNTAX.md) covers the rest side by side.
 
 ---
 
-**Start here:** [PHILOSOPHY.md](PHILOSOPHY.md) → Understand the "why" before the "how"
+## When not to
+
+- Network clients: latency dominates, not CPU.
+- Metaprogramming gems: nothing to compute.
+- Thin wrappers around system commands.
+- One hot method you could fix in Ruby with a better algorithm.
+
+---
+
+## Repository
+
+```
+README.md               you are here
+MIGRATION.md            Ruby → Rust in stages, each one shippable
+PHILOSOPHY.md           why the core decides and the boundary guards
+FFI_HYBRID.md           optional native tier, pure Ruby fallback
+HARDENED_BOUNDARY.md    native required, matryona-machines glue
+MIRROR_API.md           parallel implementations, no FFI
+SYNTAX.md               Ruby → Rust reading guide
+demo/                   FFI Hybrid reference gem (Ruby, Rust, JVM tiers)
+demo/IMPLEMENTATIONS.md CRuby / JRuby / TruffleRuby results, re-checked 2026-11
+```
+
+---
+
+## FAQ
+
+**Why not a C extension?** C extension code is coupled to Ruby and reusable
+nowhere else. Here the core is a crate on crates.io, used by firmware, CLIs
+and services; the gem is one consumer.
+
+**Why not FFI for everything?** Typestate (`Vehicle<Parked>` →
+`Vehicle<Idling>`) cannot cross into Ruby's mutable objects. When ownership
+models differ, two implementations ([Mirror API](MIRROR_API.md)) keep both
+sets of guarantees.
+
+**Why does the Hardened Boundary drop the fallback?** A stateful decision
+implemented twice is two sources of truth, and the Ruby copy is the one that
+drifts. JRuby and TruffleRuby cannot load magnus anyway
+([why](demo/IMPLEMENTATIONS.md)).
+
+**What do I lose?** `binding.irb` inside the logic. A Rust core is compiled
+code irb can't step into. FFI Hybrid keeps it (`DISABLE_MATRYOSHKA_NATIVE=1`
+puts you back in the Ruby tier); a Hardened Boundary doesn't. That's why
+"it's slow" is the only good reason to put Ruby code behind Rust, and why
+state_machines never was ([why](PHILOSOPHY.md#the-price-rust-kills-observability)).
+
+**Do I need Rust first?** No. Read a Ruby method, then its port.
+
+**Zig?** Fast, but no central package registry to share a core through. For
+Zig anyway: [zig.rb](https://github.com/furunkel/zig.rb).
+
+**Go?** Two garbage collectors in one process, no `no_std`. See
+[PHILOSOPHY.md](PHILOSOPHY.md#why-not-go-lessons-learned).
+
+---
+
+MIT. Start with [PHILOSOPHY.md](PHILOSOPHY.md).
